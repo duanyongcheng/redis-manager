@@ -37,17 +37,27 @@ func (s *RedisService) storeClusterScanCursor(cursor clusterScanCursor) uint64 {
 	return token
 }
 
-func (s *RedisService) lookupClusterScanCursor(connID string, token uint64) (clusterScanCursor, bool) {
+func (s *RedisService) lookupClusterScanCursor(connID string, db int, token uint64) (clusterScanCursor, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.clusterScans == nil {
 		return clusterScanCursor{}, false
 	}
 	cursor, ok := s.clusterScans[token]
-	if !ok || cursor.connID != connID {
+	if !ok || cursor.connID != connID || cursor.db != db {
 		return clusterScanCursor{}, false
 	}
 	return cursor, true
+}
+
+func (s *RedisService) effectiveTargetDB(connID string, requestedDB int) int {
+	s.mu.Lock()
+	record, ok := s.records[connID]
+	s.mu.Unlock()
+	if !ok {
+		return defaultDB
+	}
+	return resolveTargetDB(record, requestedDB)
 }
 
 // ScanKeys reads one Redis SCAN page and enriches every key with metadata.
@@ -69,7 +79,7 @@ func (s *RedisService) ScanKeys(connID string, db int, pattern string, cursor ui
 	defer cancel()
 
 	if cc, ok := client.(*redis.ClusterClient); ok {
-		return s.scanClusterKeys(ctx, connID, cc, pattern, cursor, count)
+		return s.scanClusterKeys(ctx, connID, s.effectiveTargetDB(connID, db), cc, pattern, cursor, count)
 	}
 
 	keys, next, err := client.Scan(ctx, cursor, pattern, int64(count)).Result()
@@ -86,6 +96,7 @@ func (s *RedisService) ScanKeys(connID string, db int, pattern string, cursor ui
 func (s *RedisService) scanClusterKeys(
 	ctx context.Context,
 	connID string,
+	db int,
 	cc *redis.ClusterClient,
 	pattern string,
 	cursor uint64,
@@ -99,11 +110,16 @@ func (s *RedisService) scanClusterKeys(
 	if err != nil {
 		return KeyPage{}, err
 	}
+	masterAddrs := make([]string, len(masters))
+	for i, master := range masters {
+		masterAddrs[i] = master.Options().Addr
+	}
+	topology := strings.Join(masterAddrs, ",")
 
 	scanFn := func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
 		return masters[shardIdx].Scan(ctx, shardCursor, pattern, int64(count)).Result()
 	}
-	keys, nextToken, done, err := s.advanceClusterScan(connID, len(masters), cursor, scanFn)
+	keys, nextToken, done, err := s.advanceClusterScan(connID, db, topology, len(masters), cursor, scanFn)
 	if err != nil {
 		return KeyPage{}, err
 	}
@@ -120,25 +136,27 @@ func (s *RedisService) scanClusterKeys(
 
 func (s *RedisService) advanceClusterScan(
 	connID string,
+	db int,
+	topology string,
 	masterCount int,
 	cursor uint64,
 	scanShard func(shardIdx int, shardCursor uint64) ([]string, uint64, error),
 ) ([]string, uint64, bool, error) {
-	if masterCount == 0 {
-		return []string{}, 0, true, nil
-	}
 	shardIdx := 0
 	var shardCursor uint64
 	if cursor > 0 {
-		state, ok := s.lookupClusterScanCursor(connID, cursor)
+		state, ok := s.lookupClusterScanCursor(connID, db, cursor)
 		if !ok {
 			return nil, 0, false, errors.New("cluster scan cursor expired, please rescan")
 		}
+		if state.topology != topology || state.shardIdx < 0 || state.shardIdx >= masterCount {
+			return nil, 0, false, errors.New("cluster topology changed, please rescan")
+		}
 		shardIdx = state.shardIdx
 		shardCursor = state.shardCursor
-		if shardIdx < 0 || shardIdx >= masterCount {
-			return []string{}, 0, true, nil
-		}
+	}
+	if masterCount == 0 {
+		return []string{}, 0, true, nil
 	}
 
 	var collected []string
@@ -151,6 +169,8 @@ func (s *RedisService) advanceClusterScan(
 		if nextShardCursor != 0 {
 			nextToken := s.storeClusterScanCursor(clusterScanCursor{
 				connID:      connID,
+				db:          db,
+				topology:    topology,
 				shardIdx:    shardIdx,
 				shardCursor: nextShardCursor,
 			})
@@ -164,6 +184,8 @@ func (s *RedisService) advanceClusterScan(
 		if len(collected) > 0 {
 			nextToken := s.storeClusterScanCursor(clusterScanCursor{
 				connID:      connID,
+				db:          db,
+				topology:    topology,
 				shardIdx:    shardIdx,
 				shardCursor: 0,
 			})

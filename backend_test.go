@@ -889,9 +889,10 @@ func TestIPv6NewRedisClientAndSafePerDBClientPool(t *testing.T) {
 
 func TestClusterScanPaginationAndMultiMasterAggregation(t *testing.T) {
 	svc := newTestRedisService(t.TempDir(), newFakeSecretStore())
+	const topology3 = "10.0.0.1:7000,10.0.0.2:7000,10.0.0.3:7000"
 
 	// 3 shards: shard 0 is empty, shard 1 has 2 pages, shard 2 has 1 page.
-	keys, cursor1, done1, err := svc.advanceClusterScan("cluster-1", 3, 0, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
+	keys, cursor1, done1, err := svc.advanceClusterScan("cluster-1", 0, topology3, 3, 0, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
 		switch shardIdx {
 		case 0:
 			return nil, 0, nil
@@ -910,7 +911,35 @@ func TestClusterScanPaginationAndMultiMasterAggregation(t *testing.T) {
 		t.Fatalf("step 1 = (%v, cursor=%d, done=%v, err=%v)", keys, cursor1, done1, err)
 	}
 
-	keys2, cursor2, done2, err := svc.advanceClusterScan("cluster-1", 3, cursor1, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
+	// RM-13: DB mismatch or connection ID mismatch rejects cursor as expired.
+	if _, _, _, err := svc.advanceClusterScan("cluster-1", 1, topology3, 3, cursor1, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run on DB mismatch")
+		return nil, 0, nil
+	}); err == nil || !strings.Contains(err.Error(), "cluster scan cursor expired") {
+		t.Fatalf("expected expired error on DB mismatch, got %v", err)
+	}
+	if _, _, _, err := svc.advanceClusterScan("cluster-2", 0, topology3, 3, cursor1, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run on connID mismatch")
+		return nil, 0, nil
+	}); err == nil || !strings.Contains(err.Error(), "cluster scan cursor expired") {
+		t.Fatalf("expected expired error on connID mismatch, got %v", err)
+	}
+
+	// RM-13: failover (same master count, different addr) or scale-up returns topology-changed error.
+	if _, _, _, err := svc.advanceClusterScan("cluster-1", 0, "10.0.0.1:7000,10.0.0.4:7000,10.0.0.3:7000", 3, cursor1, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run after failover")
+		return nil, 0, nil
+	}); err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error on failover, got %v", err)
+	}
+	if _, _, _, err := svc.advanceClusterScan("cluster-1", 0, "10.0.0.1:7000,10.0.0.2:7000,10.0.0.3:7000,10.0.0.4:7000", 4, cursor1, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run after scale-up")
+		return nil, 0, nil
+	}); err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error on scale-up, got %v", err)
+	}
+
+	keys2, cursor2, done2, err := svc.advanceClusterScan("cluster-1", 0, topology3, 3, cursor1, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
 		if shardIdx != 1 || shardCursor != 77 {
 			t.Fatalf("unexpected shard state in step 2: shard=%d cursor=%d", shardIdx, shardCursor)
 		}
@@ -920,7 +949,27 @@ func TestClusterScanPaginationAndMultiMasterAggregation(t *testing.T) {
 		t.Fatalf("step 2 = (%v, cursor=%d, done=%v, err=%v)", keys2, cursor2, done2, err)
 	}
 
-	keys3, cursor3, done3, err := svc.advanceClusterScan("cluster-1", 3, cursor2, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
+	// RM-13: scale-down where stored shardIdx (2) >= masterCount (2) or masterCount == 0 must NOT silently return done=true.
+	if _, _, done, err := svc.advanceClusterScan("cluster-1", 0, "10.0.0.1:7000,10.0.0.2:7000", 2, cursor2, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run after scale-down")
+		return nil, 0, nil
+	}); done || err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error on scale-down (not silent done=true), got done=%v err=%v", done, err)
+	}
+	if _, _, done, err := svc.advanceClusterScan("cluster-1", 0, topology3, 2, cursor2, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run when shardIdx >= masterCount")
+		return nil, 0, nil
+	}); done || err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error when shardIdx >= masterCount, got done=%v err=%v", done, err)
+	}
+	if _, _, done, err := svc.advanceClusterScan("cluster-1", 0, "", 0, cursor2, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run when masters drop to 0")
+		return nil, 0, nil
+	}); done || err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error when masters drop to 0, got done=%v err=%v", done, err)
+	}
+
+	keys3, cursor3, done3, err := svc.advanceClusterScan("cluster-1", 0, topology3, 3, cursor2, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
 		if shardIdx != 2 || shardCursor != 0 {
 			t.Fatalf("unexpected shard state in step 3: shard=%d cursor=%d", shardIdx, shardCursor)
 		}
@@ -930,7 +979,7 @@ func TestClusterScanPaginationAndMultiMasterAggregation(t *testing.T) {
 		t.Fatalf("step 3 = (%v, cursor=%d, done=%v, err=%v)", keys3, cursor3, done3, err)
 	}
 
-	if _, _, _, err := svc.advanceClusterScan("cluster-1", 3, 999999, func(int, uint64) ([]string, uint64, error) {
+	if _, _, _, err := svc.advanceClusterScan("cluster-1", 0, topology3, 3, 999999, func(int, uint64) ([]string, uint64, error) {
 		return nil, 0, nil
 	}); err == nil || !strings.Contains(err.Error(), "cluster scan cursor expired") {
 		t.Fatalf("expected expired cursor error, got %v", err)

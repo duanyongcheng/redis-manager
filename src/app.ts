@@ -1,5 +1,5 @@
 import { bindCharts } from "./core/charts";
-import { api, errorMessage, redis, type Connection } from "./core/api";
+import { api, errorMessage, redis } from "./core/api";
 import { esc, ms, splitCommandLine } from "./core/format";
 import { icon } from "./core/icons";
 import {
@@ -63,7 +63,14 @@ import {
   type NewKeyDraft,
 } from "./views/browser";
 import { cliGuardHtml, cliView } from "./views/cli";
-import { connectionDialog, connectionsView, editorDraft, type EditorDraft } from "./views/connections";
+import {
+  cloneEditorDraft,
+  connectionDialog,
+  connectionsView,
+  draftConnection,
+  editorDraft,
+  type EditorDraft,
+} from "./views/connections";
 import { monitorView } from "./views/monitor";
 import { overviewView } from "./views/overview";
 import { settingsView } from "./views/settings";
@@ -629,25 +636,6 @@ function readDraft(): EditorDraft {
   return draft;
 }
 
-function draftConnection(draft: EditorDraft): Connection {
-  return {
-    id: draft.id,
-    name: draft.name,
-    group: draft.group,
-    host: draft.host,
-    port: draft.port || 6379,
-    db: Number.isFinite(draft.db) && draft.db >= 0 ? draft.db : 0,
-    mode: draft.mode,
-    username: draft.username ?? "",
-    tls: Boolean(draft.tls),
-    tlsSkipVerify: Boolean(draft.tls && draft.tlsSkipVerify),
-    readOnly: Boolean(draft.readOnly),
-    color: draft.color,
-    seedNodes: draft.seedNodes ?? "",
-    sentinelMaster: draft.sentinelMaster ?? "",
-  };
-}
-
 function readNewKeyDraft(): NewKeyDraft | null {
   if (!ui.newKeyDraft) return null;
   const draft: NewKeyDraft = { ...ui.newKeyDraft };
@@ -789,23 +777,7 @@ function openCloneEditor(id: string) {
   if (!src) return;
   const editor = { mode: "new" as const };
   ui.editor = editor;
-  ui.draft = {
-    id: `conn-${Date.now().toString(36)}`,
-    name: `${src.name || `${src.host}:${src.port}`} (副本)`,
-    group: src.group,
-    host: src.host,
-    port: src.port,
-    db: src.db,
-    mode: src.mode,
-    username: src.username ?? "",
-    tls: Boolean(src.tls),
-    tlsSkipVerify: Boolean(src.tlsSkipVerify),
-    readOnly: Boolean(src.readOnly),
-    color: src.color,
-    seedNodes: src.seedNodes ?? "",
-    sentinelMaster: src.sentinelMaster ?? "",
-    password: "",
-  };
+  ui.draft = cloneEditorDraft(src);
   ui.testResult = null;
   testRequest += 1;
   patch({ connectionEditor: editor });

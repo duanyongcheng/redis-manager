@@ -890,5 +890,81 @@ await test("settings clamps maxValueBytes at 4 MiB and drops removed dead settin
   assert.equal(settings.get("maxValueBytes"), DEFAULT_SETTINGS.maxValueBytes);
 });
 
+await test("sentinel auth fields and keychain local-fallback badge wire cleanly in connection views", async () => {
+  const { cloneEditorDraft, connectionDialog, connectionsView, draftConnection, editorDraft } = await import("../src/views/connections");
+
+  const sentinelConn: Connection = {
+    id: "sent-1",
+    name: "Sentinel Prod",
+    group: "Production",
+    host: "10.0.0.10",
+    port: 26379,
+    db: 0,
+    mode: "sentinel",
+    username: "app-user",
+    tls: true,
+    tlsSkipVerify: false,
+    readOnly: false,
+    seedNodes: "10.0.0.10:26379,10.0.0.11:26379",
+    sentinelMaster: "mymaster",
+    sentinelUsername: "sentinel-acl",
+    sentinelPassword: "must-never-leak-into-draft",
+    credentialStore: "local",
+  };
+  state.connections = [{ ...sentinelConn, status: "on", version: "7.2.4", latencyMs: 1.5 }];
+
+  // Edit draft preserves sentinelUsername and always clears sentinelPassword/password.
+  state.connectionEditor = { mode: "edit", id: "sent-1" };
+  const editDraft = editorDraft(state);
+  assert.equal(editDraft.sentinelUsername, "sentinel-acl");
+  assert.equal(editDraft.sentinelPassword, "");
+  assert.equal(editDraft.password, "");
+
+  // Clone draft copies sentinelUsername/sentinelMaster, clears secrets, and omits credentialStore.
+  const cloned = cloneEditorDraft(sentinelConn);
+  assert.equal(cloned.sentinelMaster, "mymaster");
+  assert.equal(cloned.sentinelUsername, "sentinel-acl");
+  assert.equal(cloned.sentinelPassword, "");
+  assert.equal(cloned.password, "");
+  assert.equal("credentialStore" in cloned, false);
+
+  // draftConnection carries sentinelUsername and sentinelPassword without credentialStore.
+  const built = draftConnection({ ...editDraft, sentinelUsername: "ops-sentinel", sentinelPassword: "s-secret" });
+  assert.equal(built.sentinelUsername, "ops-sentinel");
+  assert.equal(built.sentinelPassword, "s-secret");
+  assert.equal("credentialStore" in built, false);
+
+  // connectionDialog shows Sentinel auth inputs in sentinel mode and hides them in standalone/cluster.
+  const editHtml = connectionDialog(state, editDraft, null);
+  assert.equal(editHtml.includes('id="cf-sentinelUsername"'), true);
+  assert.equal(editHtml.includes('placeholder="留空表示无用户名或默认用户"'), true);
+  assert.equal(editHtml.includes('id="cf-sentinelPassword"'), true);
+  assert.equal(editHtml.includes('placeholder="留空表示不修改"'), true);
+
+  state.connectionEditor = { mode: "new" };
+  const newSentinelHtml = connectionDialog(state, { ...editorDraft(state), mode: "sentinel" }, null);
+  assert.equal(newSentinelHtml.includes('id="cf-sentinelPassword"'), true);
+  assert.equal(newSentinelHtml.includes('placeholder="可选"'), true);
+
+  const standaloneHtml = connectionDialog(state, { ...editorDraft(state), mode: "standalone" }, null);
+  assert.equal(standaloneHtml.includes("cf-sentinelUsername"), false);
+  assert.equal(standaloneHtml.includes("cf-sentinelPassword"), false);
+
+  // RM-11 fallback badge renders only when credentialStorage === "keychain" && credentialStore === "local".
+  state.credentialStorage = "keychain";
+  const fallbackHtml = connectionsView(state);
+  assert.equal(
+    fallbackHtml.includes('<span class="badge warn" title="系统钥匙串写入失败，已降级为本地 AES-256-GCM 加密保存">本地降级</span>'),
+    true,
+  );
+
+  state.credentialStorage = "local";
+  assert.equal(connectionsView(state).includes("本地降级"), false);
+
+  state.credentialStorage = "keychain";
+  state.connections = [{ ...sentinelConn, credentialStore: "keychain", status: "on", version: "7.2.4", latencyMs: 1.5 }];
+  assert.equal(connectionsView(state).includes("本地降级"), false);
+});
+
 console.log(`Async state regressions: ${passed} passed, ${failed} failed.`);
 if (failed) process.exitCode = 1;

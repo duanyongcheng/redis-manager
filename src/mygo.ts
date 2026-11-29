@@ -32,8 +32,8 @@ export interface CommandSnapshot {
 }
 
 /**
- * Connection is the public connection definition. Passwords are kept in the
- * local record and are never returned to the frontend.
+ * Connection is the public connection definition. Primary and Sentinel
+ * passwords are stored separately and are never returned to the frontend.
  */
 export interface Connection {
   id: string;
@@ -50,6 +50,18 @@ export interface Connection {
   color?: string;
   seedNodes?: string;
   sentinelMaster?: string;
+  sentinelUsername?: string;
+  /**
+   * SentinelPassword is a write-only input field accepted by SaveConnection
+   * and TestConnection. It is stripped before persistence and never returned
+   * by ListConnections.
+   */
+  sentinelPassword?: string;
+  /**
+   * CredentialStore is read-only metadata indicating where the primary
+   * password is stored ("none", "local", or "keychain").
+   */
+  credentialStore?: string;
 }
 
 /** ConnectionTest is returned by TestConnection before a connection is saved. */
@@ -201,9 +213,13 @@ export const AppService = {
 
 /** RedisService owns saved connections and lazily creates Redis clients. */
 export const RedisService = {
-  /** CheckConnection tests a saved connection using its stored credential. */
+  /** CheckConnection tests a saved connection using its stored credentials. */
   checkConnection(connID: string): Promise<ConnectionTest> {
     return call("RedisService.CheckConnection", connID);
+  },
+  /** CloseAll detaches and closes all cached Redis clients and clears scan state. */
+  closeAll(): Promise<void> {
+    return call("RedisService.CloseAll");
   },
   /** DeleteConnection removes a saved connection and closes its cached clients. */
   deleteConnection(id: string): Promise<void> {
@@ -253,8 +269,9 @@ export const RedisService = {
     return call("RedisService.ListConnections");
   },
   /**
-   * SaveConnection writes a connection definition and stores its password in the
-   * configured credential backend (local AES-256-GCM file or OS keychain).
+   * SaveConnection writes a connection definition and stores its primary and
+   * sentinel passwords in the configured credential backend (local AES-256-GCM
+   * file or OS keychain).
    */
   saveConnection(input: Connection, password: string): Promise<void> {
     return call("RedisService.SaveConnection", input, password);
