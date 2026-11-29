@@ -4,12 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"io"
+	"net"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+)
+
+const (
+	maxCollectionLoadBytes = maxStringLoadBytes
+	collectionChunkSize    = 200
+	streamChunkSize        = 100
 )
 
 func (s *RedisService) storeClusterScanCursor(cursor clusterScanCursor) uint64 {
@@ -70,8 +76,11 @@ func (s *RedisService) ScanKeys(connID string, db int, pattern string, cursor ui
 	if err != nil {
 		return KeyPage{}, err
 	}
-	page := KeyPage{Cursor: next, Done: next == 0, Keys: enrichKeyMetadata(ctx, client, keys)}
-	return page, nil
+	metaKeys, err := enrichKeyMetadata(ctx, client, keys)
+	if err != nil {
+		return KeyPage{}, err
+	}
+	return KeyPage{Cursor: next, Done: next == 0, Keys: metaKeys}, nil
 }
 
 func (s *RedisService) scanClusterKeys(
@@ -82,19 +91,14 @@ func (s *RedisService) scanClusterKeys(
 	cursor uint64,
 	count int,
 ) (KeyPage, error) {
-	var mastersMu sync.Mutex
-	var masters []*redis.Client
-	if err := cc.ForEachMaster(ctx, func(_ context.Context, master *redis.Client) error {
-		mastersMu.Lock()
-		masters = append(masters, master)
-		mastersMu.Unlock()
-		return nil
-	}); err != nil {
+	masters, err := forEachMasterSample(ctx, cc, func(_ context.Context, master *redis.Client) (*redis.Client, error) {
+		return master, nil
+	}, func(master *redis.Client) string {
+		return master.Options().Addr
+	})
+	if err != nil {
 		return KeyPage{}, err
 	}
-	sort.Slice(masters, func(i, j int) bool {
-		return masters[i].Options().Addr < masters[j].Options().Addr
-	})
 
 	scanFn := func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
 		return masters[shardIdx].Scan(ctx, shardCursor, pattern, int64(count)).Result()
@@ -103,8 +107,12 @@ func (s *RedisService) scanClusterKeys(
 	if err != nil {
 		return KeyPage{}, err
 	}
+	metaKeys, err := enrichKeyMetadata(ctx, cc, keys)
+	if err != nil {
+		return KeyPage{}, err
+	}
 	return KeyPage{
-		Keys:   enrichKeyMetadata(ctx, cc, keys),
+		Keys:   metaKeys,
 		Cursor: nextToken,
 		Done:   done,
 	}, nil
@@ -172,9 +180,25 @@ type keyMetadataCommands struct {
 	encoding *redis.StringCmd
 }
 
+func isFatalPipelineError(err error) bool {
+	if err == nil || errors.Is(err, redis.Nil) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, redis.ErrClosed) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
 // enrichKeyMetadata batches the per-key lookups so a remote Redis server only
 // needs a small number of network round trips for each SCAN page.
-func enrichKeyMetadata(ctx context.Context, client redis.UniversalClient, keys []string) []KeyMeta {
+func enrichKeyMetadata(ctx context.Context, client redis.UniversalClient, keys []string) ([]KeyMeta, error) {
 	result := make([]KeyMeta, 0, len(keys))
 	for start := 0; start < len(keys); start += metadataBatchSize {
 		end := start + metadataBatchSize
@@ -183,7 +207,7 @@ func enrichKeyMetadata(ctx context.Context, client redis.UniversalClient, keys [
 		}
 		batch := keys[start:end]
 		commands := make([]keyMetadataCommands, len(batch))
-		_, _ = client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		_, pipeErr := client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 			for i, key := range batch {
 				commands[i] = keyMetadataCommands{
 					typ:      pipe.Type(ctx, key),
@@ -194,11 +218,19 @@ func enrichKeyMetadata(ctx context.Context, client redis.UniversalClient, keys [
 			}
 			return nil
 		})
+		if isFatalPipelineError(pipeErr) {
+			return nil, pipeErr
+		}
+		var firstTypeErr error
+		typeSuccessCount := 0
 		for i, key := range batch {
 			commandsForKey := commands[i]
 			meta := KeyMeta{Key: key, TTLMS: -1}
 			if typ, err := commandsForKey.typ.Result(); err == nil {
 				meta.Type = typ
+				typeSuccessCount++
+			} else if firstTypeErr == nil {
+				firstTypeErr = err
 			}
 			if ttl, err := commandsForKey.ttl.Result(); err == nil {
 				meta.TTLMS = ttl.Milliseconds()
@@ -211,8 +243,26 @@ func enrichKeyMetadata(ctx context.Context, client redis.UniversalClient, keys [
 			}
 			result = append(result, meta)
 		}
+		if len(batch) > 0 && typeSuccessCount == 0 {
+			if firstTypeErr != nil {
+				return nil, firstTypeErr
+			}
+			if pipeErr != nil {
+				return nil, pipeErr
+			}
+		}
 	}
-	return result
+	return result, nil
+}
+
+func boundedCap(total int64, limit int) int {
+	if total <= 0 {
+		return 0
+	}
+	if total > int64(limit) {
+		return limit
+	}
+	return int(total)
 }
 
 // GetValue reads a key and returns a type-specific value representation with
@@ -228,13 +278,16 @@ func (s *RedisService) GetValue(connID string, db int, key string) (RedisValue, 
 	var ttlCmd *redis.DurationCmd
 	var sizeCmd *redis.IntCmd
 	var encodingCmd *redis.StringCmd
-	_, _ = client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+	_, pipeErr := client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 		typCmd = pipe.Type(ctx, key)
 		ttlCmd = pipe.PTTL(ctx, key)
 		sizeCmd = pipe.MemoryUsage(ctx, key)
 		encodingCmd = pipe.ObjectEncoding(ctx, key)
 		return nil
 	})
+	if isFatalPipelineError(pipeErr) {
+		return RedisValue{}, pipeErr
+	}
 	typ, typeErr := typCmd.Result()
 	if typeErr != nil {
 		return RedisValue{}, typeErr
@@ -270,22 +323,36 @@ func (s *RedisService) GetValue(connID string, db int, key string) (RedisValue, 
 			break
 		}
 		value.TotalCount = hlen
-		if hlen <= maxCollectionItems {
-			value.Hash, err = client.HGetAll(ctx, key).Result()
-			if err == nil && int64(len(value.Hash)) > maxCollectionItems {
-				trimmed := make(map[string]string, maxCollectionItems)
-				for k, v := range value.Hash {
-					trimmed[k] = v
-					if len(trimmed) >= maxCollectionItems {
+		if hlen <= maxCollectionItems && (value.SizeBytes == 0 || value.SizeBytes <= maxCollectionLoadBytes) {
+			all, hErr := client.HGetAll(ctx, key).Result()
+			err = hErr
+			if err == nil {
+				hash := make(map[string]string, boundedCap(int64(len(all)), maxCollectionItems))
+				var loadedBytes int64
+				budgetExceeded := false
+				countExceeded := false
+				for k, v := range all {
+					if len(hash) >= maxCollectionItems {
+						countExceeded = true
 						break
 					}
+					entryBytes := int64(len(k) + len(v))
+					if len(hash) > 0 && loadedBytes+entryBytes > maxCollectionLoadBytes {
+						budgetExceeded = true
+						break
+					}
+					hash[k] = v
+					loadedBytes += entryBytes
 				}
-				value.Hash = trimmed
-				value.Truncated = true
+				value.Hash = hash
+				value.Truncated = budgetExceeded || countExceeded || int64(len(hash)) < hlen
 			}
 		} else {
-			hash := make(map[string]string, maxCollectionItems)
+			hash := make(map[string]string, boundedCap(hlen, maxCollectionItems))
 			var scanCursor uint64
+			var loadedBytes int64
+			budgetExceeded := false
+			countExceeded := false
 			for len(hash) < maxCollectionItems {
 				pairs, nextCursor, scanErr := client.HScan(ctx, key, scanCursor, "", 500).Result()
 				if scanErr != nil {
@@ -294,19 +361,41 @@ func (s *RedisService) GetValue(connID string, db int, key string) (RedisValue, 
 				}
 				for i := 0; i+1 < len(pairs); i += 2 {
 					field := pairs[i]
-					if _, exists := hash[field]; !exists && len(hash) >= maxCollectionItems {
+					val := pairs[i+1]
+					if prev, exists := hash[field]; exists {
+						delta := int64(len(val) - len(prev))
+						if delta > 0 && len(hash) > 1 && loadedBytes+delta > maxCollectionLoadBytes {
+							budgetExceeded = true
+							break
+						}
+						hash[field] = val
+						loadedBytes += delta
+						continue
+					}
+					if len(hash) >= maxCollectionItems {
+						countExceeded = true
 						break
 					}
-					hash[field] = pairs[i+1]
+					entryBytes := int64(len(field) + len(val))
+					if len(hash) > 0 && loadedBytes+entryBytes > maxCollectionLoadBytes {
+						budgetExceeded = true
+						break
+					}
+					hash[field] = val
+					loadedBytes += entryBytes
 				}
 				scanCursor = nextCursor
-				if scanCursor == 0 {
+				if budgetExceeded || countExceeded || scanCursor == 0 {
+					break
+				}
+				if loadedBytes >= maxCollectionLoadBytes {
+					budgetExceeded = true
 					break
 				}
 			}
 			if err == nil {
 				value.Hash = hash
-				value.Truncated = int64(len(hash)) < hlen
+				value.Truncated = budgetExceeded || countExceeded || scanCursor != 0 || int64(len(hash)) < hlen
 			}
 		}
 	case "list":
@@ -316,9 +405,52 @@ func (s *RedisService) GetValue(connID string, db int, key string) (RedisValue, 
 			break
 		}
 		value.TotalCount = llen
-		value.List, err = client.LRange(ctx, key, 0, maxCollectionItems-1).Result()
+		list := make([]string, 0, boundedCap(llen, maxCollectionItems))
+		var offset int64
+		var loadedBytes int64
+		budgetExceeded := false
+		countExceeded := false
+		for len(list) < maxCollectionItems {
+			remaining := int64(maxCollectionItems - len(list))
+			req := int64(collectionChunkSize)
+			if remaining < req {
+				req = remaining
+			}
+			batch, lErr := client.LRange(ctx, key, offset, offset+req-1).Result()
+			if lErr != nil {
+				err = lErr
+				break
+			}
+			if len(batch) == 0 {
+				break
+			}
+			for _, item := range batch {
+				if len(list) >= maxCollectionItems {
+					countExceeded = true
+					break
+				}
+				entryBytes := int64(len(item))
+				if len(list) > 0 && loadedBytes+entryBytes > maxCollectionLoadBytes {
+					budgetExceeded = true
+					break
+				}
+				list = append(list, item)
+				loadedBytes += entryBytes
+			}
+			if budgetExceeded || countExceeded || int64(len(batch)) < req {
+				break
+			}
+			offset += int64(len(batch))
+			if loadedBytes >= maxCollectionLoadBytes {
+				if int64(len(list)) < llen {
+					budgetExceeded = true
+				}
+				break
+			}
+		}
 		if err == nil {
-			value.Truncated = llen > int64(len(value.List))
+			value.List = list
+			value.Truncated = budgetExceeded || countExceeded || llen > int64(len(list))
 		}
 	case "set":
 		scard, cardErr := client.SCard(ctx, key).Result()
@@ -327,16 +459,38 @@ func (s *RedisService) GetValue(connID string, db int, key string) (RedisValue, 
 			break
 		}
 		value.TotalCount = scard
-		if scard <= maxCollectionItems {
-			value.Set, err = client.SMembers(ctx, key).Result()
-			if err == nil && len(value.Set) > maxCollectionItems {
-				value.Set = value.Set[:maxCollectionItems]
-				value.Truncated = true
+		if scard <= maxCollectionItems && (value.SizeBytes == 0 || value.SizeBytes <= maxCollectionLoadBytes) {
+			all, sErr := client.SMembers(ctx, key).Result()
+			err = sErr
+			if err == nil {
+				members := make([]string, 0, boundedCap(int64(len(all)), maxCollectionItems))
+				var loadedBytes int64
+				budgetExceeded := false
+				countExceeded := false
+				for _, member := range all {
+					if len(members) >= maxCollectionItems {
+						countExceeded = true
+						break
+					}
+					entryBytes := int64(len(member))
+					if len(members) > 0 && loadedBytes+entryBytes > maxCollectionLoadBytes {
+						budgetExceeded = true
+						break
+					}
+					members = append(members, member)
+					loadedBytes += entryBytes
+				}
+				value.Set = members
+				value.Truncated = budgetExceeded || countExceeded || int64(len(members)) < scard
 			}
 		} else {
-			seen := make(map[string]struct{}, maxCollectionItems)
-			members := make([]string, 0, maxCollectionItems)
+			capHint := boundedCap(scard, maxCollectionItems)
+			seen := make(map[string]struct{}, capHint)
+			members := make([]string, 0, capHint)
 			var scanCursor uint64
+			var loadedBytes int64
+			budgetExceeded := false
+			countExceeded := false
 			for len(members) < maxCollectionItems {
 				batch, nextCursor, scanErr := client.SScan(ctx, key, scanCursor, "", 500).Result()
 				if scanErr != nil {
@@ -347,20 +501,31 @@ func (s *RedisService) GetValue(connID string, db int, key string) (RedisValue, 
 					if _, exists := seen[member]; exists {
 						continue
 					}
-					seen[member] = struct{}{}
-					members = append(members, member)
 					if len(members) >= maxCollectionItems {
+						countExceeded = true
 						break
 					}
+					entryBytes := int64(len(member))
+					if len(members) > 0 && loadedBytes+entryBytes > maxCollectionLoadBytes {
+						budgetExceeded = true
+						break
+					}
+					seen[member] = struct{}{}
+					members = append(members, member)
+					loadedBytes += entryBytes
 				}
 				scanCursor = nextCursor
-				if scanCursor == 0 {
+				if budgetExceeded || countExceeded || scanCursor == 0 {
+					break
+				}
+				if loadedBytes >= maxCollectionLoadBytes {
+					budgetExceeded = true
 					break
 				}
 			}
 			if err == nil {
 				value.Set = members
-				value.Truncated = int64(len(members)) < scard
+				value.Truncated = budgetExceeded || countExceeded || scanCursor != 0 || int64(len(members)) < scard
 			}
 		}
 	case "zset":
@@ -370,14 +535,53 @@ func (s *RedisService) GetValue(connID string, db int, key string) (RedisValue, 
 			break
 		}
 		value.TotalCount = zcard
-		items, zErr := client.ZRangeWithScores(ctx, key, 0, maxCollectionItems-1).Result()
-		err = zErr
-		if err == nil {
-			value.ZSet = make([]ZSetEntry, 0, len(items))
-			for _, item := range items {
-				value.ZSet = append(value.ZSet, ZSetEntry{Member: fmt.Sprint(item.Member), Score: item.Score})
+		zset := make([]ZSetEntry, 0, boundedCap(zcard, maxCollectionItems))
+		var offset int64
+		var loadedBytes int64
+		budgetExceeded := false
+		countExceeded := false
+		for len(zset) < maxCollectionItems {
+			remaining := int64(maxCollectionItems - len(zset))
+			req := int64(collectionChunkSize)
+			if remaining < req {
+				req = remaining
 			}
-			value.Truncated = zcard > int64(len(value.ZSet))
+			items, zErr := client.ZRangeWithScores(ctx, key, offset, offset+req-1).Result()
+			if zErr != nil {
+				err = zErr
+				break
+			}
+			if len(items) == 0 {
+				break
+			}
+			for _, item := range items {
+				if len(zset) >= maxCollectionItems {
+					countExceeded = true
+					break
+				}
+				member := fmt.Sprint(item.Member)
+				entryBytes := int64(len(member)) + 16
+				if len(zset) > 0 && loadedBytes+entryBytes > maxCollectionLoadBytes {
+					budgetExceeded = true
+					break
+				}
+				zset = append(zset, ZSetEntry{Member: member, Score: item.Score})
+				loadedBytes += entryBytes
+			}
+			if budgetExceeded || countExceeded || int64(len(items)) < req {
+				break
+			}
+			offset += int64(len(items))
+			if loadedBytes >= maxCollectionLoadBytes {
+				if int64(len(zset)) < zcard {
+					budgetExceeded = true
+				}
+				break
+			}
+		}
+		if err == nil {
+			value.ZSet = zset
+			value.Truncated = budgetExceeded || countExceeded || zcard > int64(len(zset))
 		}
 	case "stream":
 		xlen, lenErr := client.XLen(ctx, key).Result()
@@ -386,18 +590,64 @@ func (s *RedisService) GetValue(connID string, db int, key string) (RedisValue, 
 			break
 		}
 		value.TotalCount = xlen
-		items, xErr := client.XRangeN(ctx, key, "-", "+", maxStreamItems).Result()
-		err = xErr
-		if err == nil {
-			value.Stream = make([]StreamEntry, 0, len(items))
-			for _, item := range items {
-				fields := make(map[string]string, len(item.Values))
-				for field, fieldValue := range item.Values {
-					fields[field] = fmt.Sprint(fieldValue)
-				}
-				value.Stream = append(value.Stream, StreamEntry{ID: item.ID, Values: fields})
+		stream := make([]StreamEntry, 0, boundedCap(xlen, maxStreamItems))
+		startID := "-"
+		var loadedBytes int64
+		budgetExceeded := false
+		countExceeded := false
+		for len(stream) < maxStreamItems {
+			remaining := int64(maxStreamItems - len(stream))
+			req := int64(streamChunkSize)
+			if remaining < req {
+				req = remaining
 			}
-			value.Truncated = xlen > int64(len(value.Stream))
+			items, xErr := client.XRangeN(ctx, key, startID, "+", req).Result()
+			if xErr != nil {
+				err = xErr
+				break
+			}
+			if len(items) == 0 {
+				break
+			}
+			lastID := ""
+			for _, item := range items {
+				if len(stream) >= maxStreamItems {
+					countExceeded = true
+					break
+				}
+				fields := make(map[string]string, len(item.Values))
+				entryBytes := int64(len(item.ID))
+				for field, fieldValue := range item.Values {
+					text := fmt.Sprint(fieldValue)
+					fields[field] = text
+					entryBytes += int64(len(field) + len(text))
+				}
+				if len(stream) > 0 && loadedBytes+entryBytes > maxCollectionLoadBytes {
+					budgetExceeded = true
+					break
+				}
+				stream = append(stream, StreamEntry{ID: item.ID, Values: fields})
+				loadedBytes += entryBytes
+				lastID = item.ID
+			}
+			if budgetExceeded || countExceeded || int64(len(items)) < req || lastID == "" {
+				break
+			}
+			if loadedBytes >= maxCollectionLoadBytes {
+				if int64(len(stream)) < xlen {
+					budgetExceeded = true
+				}
+				break
+			}
+			nextStart := "(" + lastID
+			if nextStart == startID {
+				break
+			}
+			startID = nextStart
+		}
+		if err == nil {
+			value.Stream = stream
+			value.Truncated = budgetExceeded || countExceeded || xlen > int64(len(stream))
 		}
 	default:
 		err = fmt.Errorf("unsupported redis type %q", typ)
@@ -419,8 +669,12 @@ func (s *RedisService) ensureConnectionWritable(connID string) error {
 	return nil
 }
 
-// DeleteKey deletes one key after the frontend's confirmation step.
-func (s *RedisService) DeleteKey(connID string, db int, key string) error {
+func (s *RedisService) withWritableClient(
+	connID string,
+	db int,
+	key string,
+	fn func(context.Context, redis.UniversalClient) error,
+) error {
 	if err := s.ensureConnectionWritable(connID); err != nil {
 		return err
 	}
@@ -433,91 +687,57 @@ func (s *RedisService) DeleteKey(connID string, db int, key string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return client.Del(ctx, key).Err()
+	return fn(ctx, client)
+}
+
+// DeleteKey deletes one key after the frontend's confirmation step.
+func (s *RedisService) DeleteKey(connID string, db int, key string) error {
+	return s.withWritableClient(connID, db, key, func(ctx context.Context, client redis.UniversalClient) error {
+		return client.Del(ctx, key).Err()
+	})
 }
 
 // HashSet sets one field in a hash.
 func (s *RedisService) HashSet(connID string, db int, key, field, value string) error {
-	if err := s.ensureConnectionWritable(connID); err != nil {
-		return err
-	}
-	if key == "" {
-		return errors.New("key is required")
-	}
-	if field == "" {
-		return errors.New("hash field is required")
-	}
-	client, err := s.clientFor(connID, db)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return client.HSet(ctx, key, field, value).Err()
+	return s.withWritableClient(connID, db, key, func(ctx context.Context, client redis.UniversalClient) error {
+		if field == "" {
+			return errors.New("hash field is required")
+		}
+		return client.HSet(ctx, key, field, value).Err()
+	})
 }
 
 // HashDelete deletes one field from a hash.
 func (s *RedisService) HashDelete(connID string, db int, key, field string) error {
-	if err := s.ensureConnectionWritable(connID); err != nil {
-		return err
-	}
-	if key == "" {
-		return errors.New("key is required")
-	}
-	if field == "" {
-		return errors.New("hash field is required")
-	}
-	client, err := s.clientFor(connID, db)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	return client.HDel(ctx, key, field).Err()
+	return s.withWritableClient(connID, db, key, func(ctx context.Context, client redis.UniversalClient) error {
+		if field == "" {
+			return errors.New("hash field is required")
+		}
+		return client.HDel(ctx, key, field).Err()
+	})
 }
 
 // SetTTL updates or removes expiration on a key.
 func (s *RedisService) SetTTL(connID string, db int, key string, ttlSeconds int64) error {
-	if err := s.ensureConnectionWritable(connID); err != nil {
-		return err
-	}
-	if key == "" {
-		return errors.New("key is required")
-	}
-	client, err := s.clientFor(connID, db)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if ttlSeconds < 0 {
-		return client.Persist(ctx, key).Err()
-	}
-	return client.Expire(ctx, key, time.Duration(ttlSeconds)*time.Second).Err()
+	return s.withWritableClient(connID, db, key, func(ctx context.Context, client redis.UniversalClient) error {
+		if ttlSeconds < 0 {
+			return client.Persist(ctx, key).Err()
+		}
+		return client.Expire(ctx, key, time.Duration(ttlSeconds)*time.Second).Err()
+	})
 }
 
 // SetString sets a string value while preserving any existing TTL.
 func (s *RedisService) SetString(connID string, db int, key, value string) error {
-	if err := s.ensureConnectionWritable(connID); err != nil {
-		return err
-	}
-	if key == "" {
-		return errors.New("key is required")
-	}
-	client, err := s.clientFor(connID, db)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	err = client.Set(ctx, key, value, redis.KeepTTL).Err()
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "syntax error") {
-		pttl, pttlErr := client.PTTL(ctx, key).Result()
-		if pttlErr == nil && pttl > 0 {
-			return client.Set(ctx, key, value, pttl).Err()
+	return s.withWritableClient(connID, db, key, func(ctx context.Context, client redis.UniversalClient) error {
+		err := client.Set(ctx, key, value, redis.KeepTTL).Err()
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "syntax error") {
+			pttl, pttlErr := client.PTTL(ctx, key).Result()
+			if pttlErr == nil && pttl > 0 {
+				return client.Set(ctx, key, value, pttl).Err()
+			}
+			return client.Set(ctx, key, value, 0).Err()
 		}
-		return client.Set(ctx, key, value, 0).Err()
-	}
-	return err
+		return err
+	})
 }

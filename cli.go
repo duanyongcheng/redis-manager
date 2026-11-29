@@ -62,7 +62,8 @@ func interceptedCommandMessage(args []string) string {
 	if len(args) == 0 {
 		return ""
 	}
-	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	cmd := strings.ToLower(strings.TrimSpace(args[0]))
+	switch cmd {
 	case "keys":
 		return "KEYS 可能阻塞实例，请使用 SCAN 0 MATCH ... COUNT 200。"
 	case "monitor":
@@ -73,6 +74,16 @@ func interceptedCommandMessage(args []string) string {
 		return "已拦截高危命令 SHUTDOWN。"
 	case "debug":
 		return "已拦截高危命令 DEBUG。"
+	case "subscribe", "psubscribe", "ssubscribe":
+		return fmt.Sprintf("不支持在 CLI 中执行 %s：订阅模式会污染共享连接池状态。", strings.ToUpper(cmd))
+	case "sync", "psync":
+		return fmt.Sprintf("已拦截高危复制命令 %s：该命令会触发复制与 RDB 传输并独占连接。", strings.ToUpper(cmd))
+	case "hello":
+		return "不支持在 CLI 中执行 HELLO：切换协议版本或会话状态会污染共享连接池。"
+	case "quit":
+		return "不支持在 CLI 中执行 QUIT：关闭底层连接会破坏共享连接池状态。"
+	case "wait", "waitaof":
+		return fmt.Sprintf("不支持在 CLI 中执行 %s：该命令会阻塞共享连接并等待复制或持久化确认。", strings.ToUpper(cmd))
 	default:
 		return ""
 	}
@@ -341,8 +352,11 @@ var writeCommands = map[string]bool{
 	"script":  true,
 
 	// Pub/Sub
-	"publish":  true,
-	"spublish": true,
+	"publish":    true,
+	"spublish":   true,
+	"subscribe":  true,
+	"psubscribe": true,
+	"ssubscribe": true,
 
 	// Server / Persistence / Replication / Connection
 	"bgrewriteaof": true,
@@ -351,11 +365,17 @@ var writeCommands = map[string]bool{
 	"replicaof":    true,
 	"slaveof":      true,
 	"failover":     true,
+	"sync":         true,
+	"psync":        true,
 	"auth":         true,
+	"hello":        true,
+	"quit":         true,
 	"select":       true,
 	"shutdown":     true,
 	"debug":        true,
 	"monitor":      true,
+	"wait":         true,
+	"waitaof":      true,
 	"multi":        true,
 	"exec":         true,
 	"discard":      true,
