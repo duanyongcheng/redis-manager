@@ -1,6 +1,6 @@
 # Redis Manager 文档索引
 
-基于 Go + [MyGo](https://github.com/egoist/mygo) + TypeScript + Vite 实现的桌面端 Redis 管理工具（v0.3.0，支持 macOS Universal 与 Windows x64 安装包及签名自动更新）。
+基于 Go + [MyGo](https://github.com/egoist/mygo) + TypeScript + Vite 实现的桌面端 Redis 管理工具（v0.3.1，支持 macOS Universal 与 Windows x64 安装包及签名自动更新）。
 
 前端采用「实例优先」的工作区组织与协议分析台式的扁平、按列对齐界面，提供浅色（默认）/ 深色双色外观；Go 侧负责连接持久化与系统凭据存储、连接探测、`SCAN` 键空间游标浏览、多类型键值读写、CLI 会话执行、实时指标采集与应用更新。
 
@@ -16,7 +16,7 @@
 
 本地开发、构建检查与桌面端打包说明见仓库根目录 [README.md](../README.md)。
 
-## 核心功能（v0.3.0）
+## 核心功能（v0.3.1）
 
 - **连接管理**：分组组织、Standalone / Sentinel / Cluster 拓扑、ACL 认证、TLS 连接与系统凭据存储
 - **实例总览**：QPS、连接数、内存占用、PING 延迟等核心 KPI；实时吞吐曲线；诊断提示；热门命令统计与键空间分布

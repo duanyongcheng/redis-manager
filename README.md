@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  当前版本 <code>0.3.0</code> · 支持浅色（默认）/ 深色配色 · 提供 macOS 与 Windows 发布构建
+  当前版本 <code>0.3.1</code> · 支持浅色（默认）/ 深色配色 · 提供 macOS 与 Windows 发布构建
 </p>
 
 ![总览（默认浅色）](docs/screenshots/overview-light.png)
@@ -204,7 +204,7 @@ Apple Silicon 默认构建产物路径：
 ```text
 build/darwin-arm64/
 ├── redis-manager.app
-└── redis-manager-0.3.0-arm64.dmg
+└── redis-manager-0.3.1-arm64.dmg
 ```
 
 应用版本号统一读取自 [mygo.config.ts](mygo.config.ts)，桌面图标由 [resources/icon.png](resources/icon.png) 自动转换生成。构建脚本常用参数：
@@ -256,7 +256,7 @@ build/darwin-arm64/
 
 - **集合类型可视化写入**：图形界面目前已覆盖新建键（String / Hash）、TTL 修改/持久化、String 编辑、Hash 字段写入与删除以及键删除；List / Set / ZSet / Stream 的元素级写入仍建议通过内置 CLI 完成。
 - **只读模式定位**：连接级只读与 CLI 只读模式通过客户端与本地 Go 服务侧拦截写命令，旨在防范日常误操作；生产环境的严格权限边界仍建议配合服务端 Redis ACL 账号控制。
-- **大值保护上限**：为避免阻塞单线程 Redis 与前端界面，服务端对 String 单次最多加载前 4 MiB（`GETRANGE`），Hash / Set / List / ZSet 最多加载前 2,000 项（大 Hash / Set 自动改走 `HSCAN` / `SSCAN`），Stream 最多读取 500 条消息；前端渲染上限可在设置中按需调整（256 KB ～ 32 MB）。
+- **大值保护上限**：为避免阻塞单线程 Redis 与前端界面，服务端对 String 单次最多加载前 4 MiB（`GETRANGE`），Hash / Set / List / ZSet 最多加载前 2,000 项（大 Hash / Set 自动改走 `HSCAN` / `SSCAN`），Stream 最多读取 500 条消息，所有集合类型均受单次 4 MiB 累计字节预算约束；前端渲染上限可在设置中按需调整（256 KB ～ 4 MB）。
 - **后续规划**：SSH 隧道（Bastion）、mTLS 客户端证书及更多集合类型的图形化编辑属于后续迭代方向。
 
 ## 项目结构
