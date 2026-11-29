@@ -122,6 +122,10 @@ func writeAtomicFile(path string, data []byte, perm os.FileMode) error {
 		_ = f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -129,6 +133,12 @@ func writeAtomicFile(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	cleanup = false
+	// Best-effort parent directory sync; ignored on platforms/filesystems
+	// (such as Windows) where syncing a directory handle is unsupported.
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
 	return nil
 }
 
@@ -278,7 +288,7 @@ func (s *RedisService) credentialStatusLocked() CredentialStorageStatus {
 	pending := 0
 	if s.credentialStorage == CredentialStorageLocal {
 		for _, record := range s.records {
-			if record.CredentialStore == credentialStoreKeychain {
+			if record.CredentialStore == credentialStoreKeychain || record.SentinelCredentialStore == credentialStoreKeychain {
 				pending++
 			}
 		}
@@ -317,67 +327,125 @@ func (s *RedisService) SetCredentialStorage(mode string) (CredentialStorageStatu
 
 func (s *RedisService) switchToLocalStorage() (CredentialStorageStatus, error) {
 	s.mu.Lock()
+	s.ensureMapsLocked()
+	prevStorage := s.credentialStorage
 	s.credentialStorage = CredentialStorageLocal
 	if err := s.savePreferencesLocked(); err != nil {
+		s.credentialStorage = prevStorage
 		s.mu.Unlock()
 		return CredentialStorageStatus{}, err
 	}
 
 	var toDeleteFromKeychain []string
 	var needKeychainRead []string
+	var toDeleteSentinelFromKeychain []string
+	var needSentinelKeychainRead []string
 	dirty := false
 
+	stagedRecords := make(map[string]connectionRecord, len(s.records))
+	stagedPasswords := make(map[string]string)
+	stagedSentinelPasswords := make(map[string]string)
+
 	for id, rec := range s.records {
-		if rec.Password != "" {
+		recDirty := false
+
+		// Primary password
+		switch {
+		case rec.Password != "":
 			enc, err := s.encryptPasswordLocked(rec.Password)
 			if err != nil {
 				s.mu.Unlock()
 				return CredentialStorageStatus{}, err
 			}
-			s.passwords[id] = rec.Password
+			stagedPasswords[id] = rec.Password
 			rec.EncryptedPassword = enc
 			rec.Password = ""
 			rec.CredentialStore = credentialStoreLocal
-			s.records[id] = rec
-			dirty = true
-			continue
-		}
-		if rec.EncryptedPassword != "" {
+			recDirty = true
+		case rec.EncryptedPassword != "":
 			if rec.CredentialStore != credentialStoreLocal {
 				rec.CredentialStore = credentialStoreLocal
-				s.records[id] = rec
-				dirty = true
+				recDirty = true
 			}
-			continue
-		}
-		if rec.CredentialStore == credentialStoreNone {
-			continue
-		}
-		if pw, cached := s.passwords[id]; cached {
-			if pw == "" {
-				rec.CredentialStore = credentialStoreNone
-			} else {
-				enc, err := s.encryptPasswordLocked(pw)
-				if err != nil {
-					s.mu.Unlock()
-					return CredentialStorageStatus{}, err
+		case rec.CredentialStore == credentialStoreNone:
+			// Nothing to migrate.
+		default:
+			if pw, cached := s.passwords[id]; cached {
+				if pw == "" {
+					rec.CredentialStore = credentialStoreNone
+				} else {
+					enc, err := s.encryptPasswordLocked(pw)
+					if err != nil {
+						s.mu.Unlock()
+						return CredentialStorageStatus{}, err
+					}
+					rec.EncryptedPassword = enc
+					rec.CredentialStore = credentialStoreLocal
 				}
-				rec.EncryptedPassword = enc
-				rec.CredentialStore = credentialStoreLocal
+				rec.Password = ""
+				recDirty = true
+				toDeleteFromKeychain = append(toDeleteFromKeychain, id)
+			} else {
+				needKeychainRead = append(needKeychainRead, id)
 			}
-			rec.Password = ""
-			s.records[id] = rec
-			dirty = true
-			toDeleteFromKeychain = append(toDeleteFromKeychain, id)
-			continue
 		}
-		needKeychainRead = append(needKeychainRead, id)
+
+		// Sentinel password
+		switch {
+		case rec.SentinelPassword != "":
+			enc, err := s.encryptPasswordLocked(rec.SentinelPassword)
+			if err != nil {
+				s.mu.Unlock()
+				return CredentialStorageStatus{}, err
+			}
+			stagedSentinelPasswords[id] = rec.SentinelPassword
+			rec.EncryptedSentinelPassword = enc
+			rec.SentinelPassword = ""
+			rec.SentinelCredentialStore = credentialStoreLocal
+			recDirty = true
+		case rec.EncryptedSentinelPassword != "":
+			if rec.SentinelCredentialStore != credentialStoreLocal {
+				rec.SentinelCredentialStore = credentialStoreLocal
+				recDirty = true
+			}
+		case rec.SentinelCredentialStore == credentialStoreKeychain:
+			if spw, cached := s.sentinelPasswords[id]; cached {
+				if spw == "" {
+					rec.SentinelCredentialStore = credentialStoreNone
+				} else {
+					enc, err := s.encryptPasswordLocked(spw)
+					if err != nil {
+						s.mu.Unlock()
+						return CredentialStorageStatus{}, err
+					}
+					rec.EncryptedSentinelPassword = enc
+					rec.SentinelCredentialStore = credentialStoreLocal
+				}
+				rec.SentinelPassword = ""
+				recDirty = true
+				toDeleteSentinelFromKeychain = append(toDeleteSentinelFromKeychain, id)
+			} else {
+				needSentinelKeychainRead = append(needSentinelKeychainRead, id)
+			}
+		}
+
+		stagedRecords[id] = rec
+		if recDirty {
+			dirty = true
+		}
 	}
 
 	if dirty {
-		if err := s.saveLocked(); err != nil {
+		if err := s.writeRecordsLocked(stagedRecords); err != nil {
 			s.mu.Unlock()
 			return CredentialStorageStatus{}, err
+		}
+		s.records = stagedRecords
+		for id, pw := range stagedPasswords {
+			s.passwords[id] = pw
+		}
+		for id, spw := range stagedSentinelPasswords {
+			s.sentinelPasswords[id] = spw
 		}
 	}
 	s.mu.Unlock()
@@ -385,6 +453,9 @@ func (s *RedisService) switchToLocalStorage() (CredentialStorageStatus, error) {
 	secrets := s.secretBackend()
 	for _, id := range toDeleteFromKeychain {
 		_ = secrets.Delete(passwordSecretKey(id))
+	}
+	for _, id := range toDeleteSentinelFromKeychain {
+		_ = secrets.Delete(sentinelPasswordSecretKey(id))
 	}
 
 	for _, id := range needKeychainRead {
@@ -400,19 +471,28 @@ func (s *RedisService) switchToLocalStorage() (CredentialStorageStatus, error) {
 		switch {
 		case getErr == nil:
 			pw := string(secret)
+			prev := rec
 			s.passwords[id] = pw
 			if pw == "" {
 				rec.CredentialStore = credentialStoreNone
 				rec.Password = ""
 				rec.EncryptedPassword = ""
+				s.records[id] = rec
+				if s.saveLocked() == nil {
+					deleteAfterSave = true
+				} else {
+					s.records[id] = prev
+				}
 			} else if enc, encErr := s.encryptPasswordLocked(pw); encErr == nil {
 				rec.EncryptedPassword = enc
 				rec.Password = ""
 				rec.CredentialStore = credentialStoreLocal
-			}
-			s.records[id] = rec
-			if s.saveLocked() == nil {
-				deleteAfterSave = true
+				s.records[id] = rec
+				if s.saveLocked() == nil {
+					deleteAfterSave = true
+				} else {
+					s.records[id] = prev
+				}
 			}
 		case errors.Is(getErr, mygo.ErrSecretNotFound):
 			s.passwords[id] = ""
@@ -435,6 +515,63 @@ func (s *RedisService) switchToLocalStorage() (CredentialStorageStatus, error) {
 		}
 	}
 
+	for _, id := range needSentinelKeychainRead {
+		secret, getErr := secrets.Get(sentinelPasswordSecretKey(id))
+		deleteAfterSave := false
+
+		s.mu.Lock()
+		rec, ok := s.records[id]
+		if !ok {
+			s.mu.Unlock()
+			continue
+		}
+		switch {
+		case getErr == nil:
+			spw := string(secret)
+			prev := rec
+			s.sentinelPasswords[id] = spw
+			if spw == "" {
+				rec.SentinelCredentialStore = credentialStoreNone
+				rec.SentinelPassword = ""
+				rec.EncryptedSentinelPassword = ""
+				s.records[id] = rec
+				if s.saveLocked() == nil {
+					deleteAfterSave = true
+				} else {
+					s.records[id] = prev
+				}
+			} else if enc, encErr := s.encryptPasswordLocked(spw); encErr == nil {
+				rec.EncryptedSentinelPassword = enc
+				rec.SentinelPassword = ""
+				rec.SentinelCredentialStore = credentialStoreLocal
+				s.records[id] = rec
+				if s.saveLocked() == nil {
+					deleteAfterSave = true
+				} else {
+					s.records[id] = prev
+				}
+			}
+		case errors.Is(getErr, mygo.ErrSecretNotFound):
+			s.sentinelPasswords[id] = ""
+			rec.SentinelCredentialStore = credentialStoreNone
+			s.records[id] = rec
+			_ = s.saveLocked()
+		case errors.Is(getErr, errors.ErrUnsupported):
+			s.sentinelPasswords[id] = ""
+		default:
+			if rec.SentinelCredentialStore == "" {
+				rec.SentinelCredentialStore = credentialStoreKeychain
+				s.records[id] = rec
+				_ = s.saveLocked()
+			}
+		}
+		s.mu.Unlock()
+
+		if deleteAfterSave {
+			_ = secrets.Delete(sentinelPasswordSecretKey(id))
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.credentialStatusLocked(), nil
@@ -442,7 +579,9 @@ func (s *RedisService) switchToLocalStorage() (CredentialStorageStatus, error) {
 
 func (s *RedisService) switchToKeychainStorage() (CredentialStorageStatus, error) {
 	s.mu.Lock()
+	s.ensureMapsLocked()
 	toStore := make(map[string]string)
+	toStoreSentinel := make(map[string]string)
 	for id, rec := range s.records {
 		switch {
 		case rec.Password != "":
@@ -459,6 +598,22 @@ func (s *RedisService) switchToKeychainStorage() (CredentialStorageStatus, error
 		case s.passwords[id] != "" && rec.CredentialStore != credentialStoreKeychain:
 			toStore[id] = s.passwords[id]
 		}
+
+		switch {
+		case rec.SentinelPassword != "":
+			toStoreSentinel[id] = rec.SentinelPassword
+		case rec.EncryptedSentinelPassword != "":
+			spw, err := s.decryptPasswordLocked(rec.EncryptedSentinelPassword)
+			if err != nil {
+				s.mu.Unlock()
+				return CredentialStorageStatus{}, fmt.Errorf("解密连接 %q 的本地哨兵密码失败: %w", rec.Name, err)
+			}
+			if spw != "" {
+				toStoreSentinel[id] = spw
+			}
+		case s.sentinelPasswords[id] != "" && rec.SentinelCredentialStore != credentialStoreKeychain:
+			toStoreSentinel[id] = s.sentinelPasswords[id]
+		}
 	}
 	s.mu.Unlock()
 
@@ -468,31 +623,63 @@ func (s *RedisService) switchToKeychainStorage() (CredentialStorageStatus, error
 			return CredentialStorageStatus{}, fmt.Errorf("写入系统钥匙串失败: %w", err)
 		}
 	}
+	for id, spw := range toStoreSentinel {
+		if err := secrets.Set(sentinelPasswordSecretKey(id), []byte(spw)); err != nil {
+			return CredentialStorageStatus{}, fmt.Errorf("写入系统钥匙串失败: %w", err)
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prevStorage := s.credentialStorage
 	s.credentialStorage = CredentialStorageKeychain
 	if err := s.savePreferencesLocked(); err != nil {
+		s.credentialStorage = prevStorage
 		return CredentialStorageStatus{}, err
 	}
+	stagedRecords := make(map[string]connectionRecord, len(s.records))
 	dirty := false
 	for id, rec := range s.records {
-		if pw, ok := toStore[id]; ok {
-			s.passwords[id] = pw
+		recDirty := false
+		if _, ok := toStore[id]; ok {
 			rec.Password = ""
 			rec.EncryptedPassword = ""
 			rec.CredentialStore = credentialStoreKeychain
-			s.records[id] = rec
-			dirty = true
+			recDirty = true
 		} else if rec.EncryptedPassword == "" && rec.Password == "" && rec.CredentialStore == credentialStoreLocal {
 			rec.CredentialStore = credentialStoreNone
-			s.records[id] = rec
+			recDirty = true
+		}
+
+		if _, ok := toStoreSentinel[id]; ok {
+			rec.SentinelPassword = ""
+			rec.EncryptedSentinelPassword = ""
+			rec.SentinelCredentialStore = credentialStoreKeychain
+			recDirty = true
+		} else if rec.EncryptedSentinelPassword == "" && rec.SentinelPassword == "" && rec.SentinelCredentialStore == credentialStoreLocal {
+			rec.SentinelCredentialStore = credentialStoreNone
+			recDirty = true
+		}
+
+		stagedRecords[id] = rec
+		if recDirty {
 			dirty = true
 		}
 	}
 	if dirty {
-		if err := s.saveLocked(); err != nil {
+		if err := s.writeRecordsLocked(stagedRecords); err != nil {
 			return CredentialStorageStatus{}, err
+		}
+		s.records = stagedRecords
+		for id, pw := range toStore {
+			if _, exists := s.records[id]; exists {
+				s.passwords[id] = pw
+			}
+		}
+		for id, spw := range toStoreSentinel {
+			if _, exists := s.records[id]; exists {
+				s.sentinelPasswords[id] = spw
+			}
 		}
 	}
 	return s.credentialStatusLocked(), nil
@@ -500,6 +687,7 @@ func (s *RedisService) switchToKeychainStorage() (CredentialStorageStatus, error
 
 func (s *RedisService) resolvePassword(id string) (string, error) {
 	s.mu.Lock()
+	s.ensureMapsLocked()
 	record, ok := s.records[id]
 	if !ok {
 		s.mu.Unlock()
@@ -552,6 +740,7 @@ func (s *RedisService) resolvePassword(id string) (string, error) {
 		pw := string(secret)
 		s.passwords[id] = pw
 		if s.credentialStorage == CredentialStorageLocal {
+			prev := current
 			if pw == "" {
 				current.CredentialStore = credentialStoreNone
 				current.Password = ""
@@ -559,6 +748,8 @@ func (s *RedisService) resolvePassword(id string) (string, error) {
 				s.records[id] = current
 				if s.saveLocked() == nil {
 					deleteFromKeychain = true
+				} else {
+					s.records[id] = prev
 				}
 			} else if enc, encErr := s.encryptPasswordLocked(pw); encErr == nil {
 				current.EncryptedPassword = enc
@@ -567,6 +758,8 @@ func (s *RedisService) resolvePassword(id string) (string, error) {
 				s.records[id] = current
 				if s.saveLocked() == nil {
 					deleteFromKeychain = true
+				} else {
+					s.records[id] = prev
 				}
 			}
 		} else if current.CredentialStore == "" {
@@ -603,5 +796,104 @@ func (s *RedisService) resolvePassword(id string) (string, error) {
 		}
 		s.mu.Unlock()
 		return "", fmt.Errorf("无法读取系统钥匙串中的密码（可在编辑连接中重新输入密码以保存到本地）: %w", getErr)
+	}
+}
+
+func (s *RedisService) resolveSentinelPassword(id string) (string, error) {
+	s.mu.Lock()
+	s.ensureMapsLocked()
+	record, ok := s.records[id]
+	if !ok {
+		s.mu.Unlock()
+		return "", fmt.Errorf("connection %q not found", id)
+	}
+	if pw, cached := s.sentinelPasswords[id]; cached {
+		s.mu.Unlock()
+		return pw, nil
+	}
+	if record.EncryptedSentinelPassword != "" {
+		pw, err := s.decryptPasswordLocked(record.EncryptedSentinelPassword)
+		if err != nil {
+			s.mu.Unlock()
+			return "", fmt.Errorf("解密本地哨兵密码失败: %w", err)
+		}
+		s.sentinelPasswords[id] = pw
+		s.mu.Unlock()
+		return pw, nil
+	}
+	if record.SentinelCredentialStore != credentialStoreKeychain {
+		s.sentinelPasswords[id] = ""
+		s.mu.Unlock()
+		return "", nil
+	}
+	s.mu.Unlock()
+
+	secrets := s.secretBackend()
+	secret, getErr := secrets.Get(sentinelPasswordSecretKey(id))
+
+	var deleteFromKeychain bool
+	s.mu.Lock()
+	current, ok := s.records[id]
+	if !ok {
+		s.mu.Unlock()
+		return "", fmt.Errorf("connection %q not found", id)
+	}
+	if pw, cached := s.sentinelPasswords[id]; cached {
+		s.mu.Unlock()
+		return pw, nil
+	}
+
+	switch {
+	case getErr == nil:
+		pw := string(secret)
+		s.sentinelPasswords[id] = pw
+		if s.credentialStorage == CredentialStorageLocal {
+			prev := current
+			if pw == "" {
+				current.SentinelCredentialStore = credentialStoreNone
+				current.SentinelPassword = ""
+				current.EncryptedSentinelPassword = ""
+				s.records[id] = current
+				if s.saveLocked() == nil {
+					deleteFromKeychain = true
+				} else {
+					s.records[id] = prev
+				}
+			} else if enc, encErr := s.encryptPasswordLocked(pw); encErr == nil {
+				current.EncryptedSentinelPassword = enc
+				current.SentinelPassword = ""
+				current.SentinelCredentialStore = credentialStoreLocal
+				s.records[id] = current
+				if s.saveLocked() == nil {
+					deleteFromKeychain = true
+				} else {
+					s.records[id] = prev
+				}
+			}
+		}
+		s.mu.Unlock()
+		if deleteFromKeychain {
+			_ = secrets.Delete(sentinelPasswordSecretKey(id))
+		}
+		return pw, nil
+
+	case errors.Is(getErr, mygo.ErrSecretNotFound):
+		s.sentinelPasswords[id] = ""
+		if s.credentialStorage == CredentialStorageLocal && current.SentinelCredentialStore == credentialStoreKeychain {
+			current.SentinelCredentialStore = credentialStoreNone
+			s.records[id] = current
+			_ = s.saveLocked()
+		}
+		s.mu.Unlock()
+		return "", nil
+
+	case errors.Is(getErr, errors.ErrUnsupported):
+		s.sentinelPasswords[id] = ""
+		s.mu.Unlock()
+		return "", nil
+
+	default:
+		s.mu.Unlock()
+		return "", fmt.Errorf("无法读取系统钥匙串中的哨兵密码（可在编辑连接中重新输入密码以保存到本地）: %w", getErr)
 	}
 }

@@ -17,6 +17,7 @@ type RedisService struct {
 	localKey          []byte
 	records           map[string]connectionRecord
 	passwords         map[string]string
+	sentinelPasswords map[string]string
 	clients           map[clientKey]redis.UniversalClient
 	clientOrder       []clientKey
 	clusterScans      map[uint64]clusterScanCursor
@@ -31,6 +32,7 @@ func NewRedisService() *RedisService {
 		credentialStorage: CredentialStorageLocal,
 		records:           make(map[string]connectionRecord),
 		passwords:         make(map[string]string),
+		sentinelPasswords: make(map[string]string),
 		clients:           make(map[clientKey]redis.UniversalClient),
 		clusterScans:      make(map[uint64]clusterScanCursor),
 		configDirFn:       defaultConfigDir,
@@ -54,6 +56,9 @@ func main() {
 			StateKey:        "main",
 			URL:             "/",
 		})
+	})
+	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
+		service.CloseAll()
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
