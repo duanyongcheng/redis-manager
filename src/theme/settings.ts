@@ -7,8 +7,6 @@ export interface Settings {
   maxValueBytes: number;
   cliHistoryLimit: number;
   cliReadOnlyDefault: boolean;
-  maskSecrets: boolean;
-  language: "zh" | "en";
 }
 
 const STORAGE_KEY = "redis-manager.settings.v3";
@@ -22,8 +20,6 @@ export const DEFAULT_SETTINGS: Settings = {
   maxValueBytes: 2 * 1024 * 1024,
   cliHistoryLimit: 500,
   cliReadOnlyDefault: true,
-  maskSecrets: false,
-  language: "zh",
 };
 
 type Listener = (settings: Settings, changed: ReadonlySet<keyof Settings>) => void;
@@ -49,16 +45,15 @@ class SettingsStore {
   }
 
   patch(patch: Partial<Settings>) {
-    const changed = new Set<keyof Settings>();
-    const next: Settings = { ...this.current };
-
+    const candidate: Record<string, unknown> = { ...this.current };
     for (const key of Object.keys(patch) as (keyof Settings)[]) {
       const value = patch[key];
-      if (value === undefined) continue;
-      if (next[key] !== value) {
-        (next as unknown as Record<string, unknown>)[key] = value;
-        changed.add(key);
-      }
+      if (value !== undefined) candidate[key] = value;
+    }
+    const next = normalize(candidate);
+    const changed = new Set<keyof Settings>();
+    for (const key of Object.keys(next) as (keyof Settings)[]) {
+      if (this.current[key] !== next[key]) changed.add(key);
     }
     if (changed.size === 0) return;
 
@@ -114,12 +109,12 @@ function readObject(key: string): Record<string, unknown> | null {
 
 function normalize(parsed: Record<string, unknown>): Settings {
   return {
-    ...DEFAULT_SETTINGS,
-    ...(parsed as Partial<Settings>),
     scheme: isScheme(parsed.scheme) ? parsed.scheme : DEFAULT_SETTINGS.scheme,
+    keyGrouping: typeof parsed.keyGrouping === "boolean" ? parsed.keyGrouping : DEFAULT_SETTINGS.keyGrouping,
     scanCount: clamp(Number(parsed.scanCount) || DEFAULT_SETTINGS.scanCount, 10, 1000),
-    maxValueBytes: clamp(Number(parsed.maxValueBytes) || DEFAULT_SETTINGS.maxValueBytes, 64 * 1024, 64 * 1024 * 1024),
+    maxValueBytes: clamp(Number(parsed.maxValueBytes) || DEFAULT_SETTINGS.maxValueBytes, 64 * 1024, 4 * 1024 * 1024),
     cliHistoryLimit: clamp(Number(parsed.cliHistoryLimit) || DEFAULT_SETTINGS.cliHistoryLimit, 50, 5000),
+    cliReadOnlyDefault: typeof parsed.cliReadOnlyDefault === "boolean" ? parsed.cliReadOnlyDefault : DEFAULT_SETTINGS.cliReadOnlyDefault,
   };
 }
 

@@ -121,6 +121,8 @@ export interface ViewState {
   collapsedGroups: Record<string, boolean>;
   /** Timestamp of the metric sample under inspection in the analyser detail pane. */
   selectedSampleAt: number | null;
+  /** Number of samples shown in the overview metric stream and history chart. */
+  windowSize: number;
   cliSessions: Record<string, CliSession[]>;
   cliActive: Record<string, number>;
 
@@ -173,6 +175,7 @@ export const state: ViewState = {
   valueError: "",
   collapsedGroups: {},
   selectedSampleAt: null,
+  windowSize: 45,
   cliSessions: {},
   cliActive: {},
   paletteOpen: false,

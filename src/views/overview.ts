@@ -1,4 +1,5 @@
 import { bytes, bytesParts, connAddress, count, duration, esc, num, pct } from "../core/format";
+import { icon } from "../core/icons";
 import { lineChart } from "../core/charts";
 import { currentConnection, currentHistory, currentOverview, windowedHistory, type ConnectionView, type MetricSample, type ViewState } from "../core/store";
 import { deriveInsights, type Insight } from "../ui/insights";
@@ -104,12 +105,8 @@ const windows = [
   { id: "90", label: "90 样本" },
 ];
 
-const windowSizes = new Map<ViewState, string>();
-export function setWindowSize(s: ViewState, size: number | string) {
-  windowSizes.set(s, String(size));
-}
 function windowSizeOf(s: ViewState): number {
-  return Number(windowSizes.get(s) ?? 45);
+  return Number.isFinite(s.windowSize) && s.windowSize > 0 ? s.windowSize : 45;
 }
 
 /* ------------------------------------------------------------------ */
@@ -266,7 +263,7 @@ function findingsList(insights: Insight[]): string {
       const iconName = tone === "ok" ? "checkCircle" : tone === "err" ? "xCircle" : tone === "info" ? "info" : "alert";
       return `<article class="finding ${tone}">
         <div class="finding-top">
-          <span class="finding-mark">${svgIcon(iconName)}</span>
+          <span class="finding-mark">${icon(iconName, 13)}</span>
           <span class="finding-title">${esc(i.title)}</span>
         </div>
         <p class="finding-detail">${esc(i.detail)}</p>
@@ -274,16 +271,6 @@ function findingsList(insights: Insight[]): string {
       </article>`;
     })
     .join("");
-}
-
-function svgIcon(name: string): string {
-  const paths: Record<string, string> = {
-    checkCircle: '<circle cx="12" cy="12" r="9"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
-    xCircle: '<circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/>',
-    alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
-    info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
-  };
-  return `<svg class="icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
 }
 
 function clock(at: number): string {

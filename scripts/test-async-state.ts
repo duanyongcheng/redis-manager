@@ -3,6 +3,7 @@
  */
 import assert from "node:assert/strict";
 import type { Connection, KeyPage, OverviewSnapshot, RedisValue, Service } from "../src/core/api";
+import { BLOCKING_COMMANDS, cliCommandGuard, isWriteCommand, writeCommands } from "../src/core/format";
 import type { KeyTarget } from "../src/core/store";
 
 type MockRedis = Pick<
@@ -780,6 +781,113 @@ await test("selectKey resets preview mode and invalidates in-flight writes durin
   write.resolve();
   await saving;
   assert.deepEqual(state.value?.hash, { source: "fresh" });
+});
+
+await test("CLI write and blocking command guards match Go cli.go rules", async () => {
+  const synced27 = [
+    "debug", "delex", "discard", "exec", "failover",
+    "hexpire", "hexpireat", "hgetdel", "hgetex", "hpersist", "hpexpire", "hpexpireat", "hsetex",
+    "monitor", "msetex", "multi", "pfdebug", "reset", "restore-asking",
+    "select", "spublish", "unwatch", "watch", "xackdel", "xdelex", "xsetid", "zrangestore",
+  ];
+  for (const cmd of synced27) {
+    assert.equal(writeCommands.has(cmd), true, `writeCommands includes ${cmd}`);
+    assert.equal(isWriteCommand(cmd.toUpperCase()), true, `isWriteCommand("${cmd.toUpperCase()}") is true`);
+    assert.equal(isWriteCommand(`${cmd} arg1 arg2`), true, `isWriteCommand("${cmd} arg1 arg2") is true`);
+  }
+
+  const rm02Intercepted = [
+    "subscribe", "psubscribe", "ssubscribe", "sync", "psync", "hello", "quit", "wait", "waitaof",
+  ];
+  const baseIntercepted = ["keys", "monitor", "select", "shutdown", "debug"];
+  const allIntercepted = [...baseIntercepted, ...rm02Intercepted];
+  assert.equal(BLOCKING_COMMANDS.size, allIntercepted.length, "BLOCKING_COMMANDS has exact 14 unconditionally intercepted commands");
+  assert.equal(BLOCKING_COMMANDS.has("script"), false, "SCRIPT is guarded by read-only mode, not unconditionally blocked");
+  for (const cmd of allIntercepted) {
+    assert.equal(BLOCKING_COMMANDS.has(cmd), true, `BLOCKING_COMMANDS includes ${cmd}`);
+    assert.deepEqual(cliCommandGuard(`${cmd.toUpperCase()} foo`, false), { kind: "blocked", command: cmd.toUpperCase() });
+    assert.deepEqual(cliCommandGuard(`${cmd.toUpperCase()} foo`, true), { kind: "blocked", command: cmd.toUpperCase() });
+  }
+  for (const cmd of rm02Intercepted) {
+    assert.equal(writeCommands.has(cmd), true, `writeCommands includes RM-02 command ${cmd}`);
+    assert.equal(isWriteCommand(cmd), true, `isWriteCommand("${cmd}") is true`);
+  }
+
+  // SCRIPT: always treated as write/mutating (matching Go cli.go)
+  for (const line of ["SCRIPT", "SCRIPT EXISTS abc", "SCRIPT SHOW abc", "SCRIPT HELP", "SCRIPT LOAD 'return 1'", "SCRIPT FLUSH"]) {
+    assert.equal(isWriteCommand(line), true, `${line} is mutating`);
+  }
+  assert.deepEqual(cliCommandGuard("SCRIPT EXISTS abc", true), { kind: "readonly", command: "SCRIPT" });
+  assert.equal(cliCommandGuard("SCRIPT EXISTS abc", false), null);
+
+  // MODULE: only LIST and HELP are read-only
+  assert.equal(isWriteCommand("MODULE LIST"), false);
+  assert.equal(isWriteCommand("MODULE HELP"), false);
+  assert.equal(isWriteCommand("MODULE"), true);
+  assert.equal(isWriteCommand("MODULE LOAD /tmp/mod.so"), true);
+  assert.equal(isWriteCommand("MODULE UNLOAD mod"), true);
+  assert.deepEqual(cliCommandGuard("MODULE LOAD mod.so", true), { kind: "readonly", command: "MODULE LOAD" });
+  assert.equal(cliCommandGuard("MODULE LIST", true), null);
+
+  // GEORADIUS / GEORADIUSBYMEMBER / SORT store variants
+  assert.equal(isWriteCommand("GEORADIUS sicily 15 37 200 km"), false);
+  assert.equal(isWriteCommand("GEORADIUS sicily 15 37 200 km STORE dest"), true);
+  assert.equal(isWriteCommand("GEORADIUS sicily 15 37 200 km storedist dest"), true);
+  assert.equal(isWriteCommand("GEORADIUSBYMEMBER sicily Palermo 200 km"), false);
+  assert.equal(isWriteCommand("GEORADIUSBYMEMBER sicily Palermo 200 km StOrE dest"), true);
+  assert.equal(isWriteCommand("GEORADIUSBYMEMBER sicily Palermo 200 km STOREDIST dest"), true);
+  assert.equal(isWriteCommand("SORT mylist"), false);
+  assert.equal(isWriteCommand("SORT mylist STORE out"), true);
+
+  // CLIENT: trackinginfo removed; only Go's 6 read-only subcommands allowed
+  for (const sub of ["list", "getname", "id", "info", "getredir", "help"]) {
+    assert.equal(isWriteCommand(`CLIENT ${sub}`), false, `CLIENT ${sub} is read-only`);
+  }
+  assert.equal(isWriteCommand("CLIENT TRACKINGINFO"), true, "CLIENT TRACKINGINFO is treated as mutating like Go");
+  assert.equal(isWriteCommand("CLIENT SETNAME foo"), true);
+  assert.equal(isWriteCommand("CLIENT"), true);
+
+  // LATENCY: only LATENCY RESET is mutating
+  assert.equal(isWriteCommand("LATENCY"), false);
+  assert.equal(isWriteCommand("LATENCY LATEST"), false);
+  assert.equal(isWriteCommand("LATENCY DOCTOR"), false);
+  assert.equal(isWriteCommand("LATENCY HISTORY command"), false);
+  assert.equal(isWriteCommand("LATENCY RESET"), true);
+  assert.equal(isWriteCommand("latency reset event"), true);
+  assert.deepEqual(cliCommandGuard("LATENCY RESET", true), { kind: "readonly", command: "LATENCY RESET" });
+  assert.equal(cliCommandGuard("LATENCY LATEST", true), null);
+
+  // Missing subcommands for subcommand-guarded commands (other than latency) return true
+  for (const cmd of ["config", "client", "slowlog", "memory", "cluster", "acl", "function", "pubsub", "xinfo", "object", "module"]) {
+    assert.equal(isWriteCommand(cmd), true, `bare ${cmd} without subcommand is treated as mutating`);
+    assert.equal(isWriteCommand([`  ${cmd.toUpperCase()}  `]), true);
+  }
+  assert.equal(isWriteCommand("ACL LOG"), false);
+  assert.equal(isWriteCommand("ACL LOG 10"), false);
+  assert.equal(isWriteCommand("ACL LOG RESET"), true);
+  assert.equal(isWriteCommand(["  CONFIG ", " GET ", "save"]), false);
+  assert.equal(isWriteCommand("CONFIG SET save ''"), true);
+  assert.deepEqual(cliCommandGuard("CONFIG SET save ''", true), { kind: "readonly", command: "CONFIG SET" });
+
+  // Safe read commands and empty inputs
+  for (const line of ["", "   ", "PING", "GET foo", "INFO server", "DBSIZE", "SCAN 0 MATCH * COUNT 10", "SLOWLOG GET 5", "MEMORY USAGE k", "CLUSTER INFO", "FUNCTION LIST", "PUBSUB CHANNELS", "XINFO STREAM s", "OBJECT ENCODING k"]) {
+    assert.equal(isWriteCommand(line), false, `read-only line: "${line}"`);
+    assert.equal(cliCommandGuard(line, true), null, `no guard for: "${line}"`);
+  }
+});
+
+await test("settings clamps maxValueBytes at 4 MiB and drops removed dead settings", async () => {
+  const { DEFAULT_SETTINGS, settings } = await import("../src/theme/settings");
+  assert.equal("maskSecrets" in DEFAULT_SETTINGS, false);
+  assert.equal("language" in DEFAULT_SETTINGS, false);
+  settings.patch({ maxValueBytes: 32 * 1024 * 1024 });
+  assert.equal(settings.get("maxValueBytes"), 4 * 1024 * 1024);
+  settings.patch({ maxValueBytes: 8 * 1024 * 1024 });
+  assert.equal(settings.get("maxValueBytes"), 4 * 1024 * 1024);
+  settings.patch({ maxValueBytes: 512 * 1024 });
+  assert.equal(settings.get("maxValueBytes"), 512 * 1024);
+  settings.reset();
+  assert.equal(settings.get("maxValueBytes"), DEFAULT_SETTINGS.maxValueBytes);
 });
 
 console.log(`Async state regressions: ${passed} passed, ${failed} failed.`);

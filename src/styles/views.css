@@ -438,6 +438,8 @@
   text-align: left;
   border-left: 2px solid transparent;
   color: var(--fg);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 26px;
 }
 .key-row:hover { background: var(--bg-hover); }
 .key-row.active { background: var(--bg-selected); border-left-color: var(--accent); }
@@ -739,9 +741,7 @@
 .cli-session {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
   height: 24px;
-  padding: 0 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   font-family: var(--font-mono);
@@ -749,16 +749,29 @@
   color: var(--fg-2);
   white-space: nowrap;
 }
-.cli-session:hover { border-color: var(--line-strong); color: var(--fg); }
+.cli-session:hover,
+.cli-session:focus-within { border-color: var(--line-strong); color: var(--fg); }
 .cli-session.active { border-color: var(--accent-line); background: var(--bg-selected); color: var(--accent); }
-.cli-session.add { border-style: dashed; color: var(--fg-3); }
+.cli-session.add { gap: 6px; padding: 0 8px; border-style: dashed; color: var(--fg-3); }
+.cli-session-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 8px;
+  border-radius: calc(var(--radius) - 1px);
+  color: inherit;
+  white-space: nowrap;
+}
+.cli-session:has(.cli-session-close) .cli-session-tab { padding-right: 6px; }
+.cli-session-tab:focus-visible { outline-offset: -1px; }
 .cli-session-close {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 14px;
   height: 14px;
-  margin-right: -2px;
+  margin-right: 5px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-xs);
@@ -772,7 +785,8 @@
   transition: opacity var(--dur) var(--ease), background var(--dur) var(--ease), color var(--dur) var(--ease);
 }
 .cli-session:hover .cli-session-close,
-.cli-session.active .cli-session-close {
+.cli-session.active .cli-session-close,
+.cli-session:focus-within .cli-session-close {
   opacity: .72;
 }
 .cli-session-close:hover,
@@ -780,6 +794,7 @@
   opacity: 1;
   background: var(--bg-hover);
   color: var(--fg);
+  outline-offset: -1px;
 }
 .cli-session-close svg,
 .cli-session-close .icon {
@@ -850,6 +865,38 @@
   border-bottom: 1px solid transparent;
 }
 .cli-prompt input:focus { border-bottom-color: var(--accent-line); }
+.cli-guard-slot {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  max-width: 45%;
+}
+.cli-guard-slot:empty { display: none; }
+.cli-guard {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cli-guard.warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.cli-guard.err {
+  border-color: var(--err-line);
+  background: var(--err-soft);
+  color: var(--err);
+}
 .cli-enter { font-size: 10px; }
 
 /* --------------------------------------------------------------- monitor */

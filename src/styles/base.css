@@ -145,14 +145,6 @@ textarea {
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .spacer { flex: 1; }
 
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-}
-
 /* The analyser's one label voice: small tracked mono, never a sentence. */
 .label {
   font-family: var(--font-mono);

@@ -1,8 +1,18 @@
 import { icon } from "../core/icons";
-import { connAddress, esc } from "../core/format";
+import { cliCommandGuard, connAddress, esc } from "../core/format";
 import { activeCliSession, cliSessionsFor, currentConnection, currentDb, type CliSession, type ViewState } from "../core/store";
 import { settings } from "../theme/settings";
 import { emptyState } from "../ui/kit";
+
+export function cliGuardHtml(line: string, readOnly: boolean, connReadOnly = false): string {
+  const guard = cliCommandGuard(line, readOnly);
+  if (!guard) return "";
+  if (guard.kind === "blocked") {
+    return `<span class="cli-guard err" role="status" title="该命令将被服务端拦截">${icon("alert", 11)} ${esc(guard.command)} 将被拦截（高危/阻塞）</span>`;
+  }
+  const scope = connReadOnly ? "连接只读" : "会话只读";
+  return `<span class="cli-guard warn" role="status" title="当前为只读模式，写命令将被服务端拦截">${icon("lock", 11)} ${scope} · 将拦截 ${esc(guard.command)}</span>`;
+}
 
 export function cliView(_s: ViewState): string {
   const conn = currentConnection();
@@ -14,10 +24,10 @@ export function cliView(_s: ViewState): string {
   const effectiveReadOnly = Boolean(conn.readOnly || active.readOnly);
 
   const sessionTabs = sessions
-    .map(
-      (session, i) =>
-        `<button type="button" class="cli-session ${session === active ? "active" : ""}" data-session-tab="${i}">${esc(session.name)}${session === active ? `<span class="kbd">${i}</span>` : ""}${sessions.length > 1 ? `<span class="cli-session-close" data-cli-close="${i}" title="关闭会话" role="button" aria-label="关闭会话">${icon("x", 10)}</span>` : ""}</button>`,
-    )
+    .map((session, i) => {
+      const isActive = session === active;
+      return `<div class="cli-session ${isActive ? "active" : ""}"><button type="button" class="cli-session-tab ${isActive ? "active" : ""}" data-session-tab="${i}" aria-pressed="${isActive}">${esc(session.name)}${isActive ? `<span class="kbd">${i}</span>` : ""}</button>${sessions.length > 1 ? `<button type="button" class="cli-session-close" data-cli-close="${i}" title="关闭会话" aria-label="关闭会话">${icon("x", 10)}</button>` : ""}</div>`;
+    })
     .join("");
 
   return `<div class="cli">
@@ -37,6 +47,7 @@ export function cliView(_s: ViewState): string {
     <form class="cli-prompt" id="cli-form">
       <span class="prompt mono">${esc(connAddress(conn))}[${db}]&gt;</span>
       <input id="cli-input" data-session="${esc(active.id)}" class="mono" placeholder="输入 Redis 命令，Enter 执行" autocomplete="off" spellcheck="false" aria-label="Redis 命令" value="${esc(active.input ?? "")}" />
+      <span class="cli-guard-slot" id="cli-guard" aria-live="polite">${cliGuardHtml(active.input ?? "", effectiveReadOnly, Boolean(conn.readOnly))}</span>
       <span class="faint mono cli-enter">↵</span>
     </form>
   </div>`;
