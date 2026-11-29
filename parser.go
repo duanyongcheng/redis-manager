@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"sort"
 	"strconv"
@@ -24,18 +25,42 @@ func parseInfo(info string) map[string]string {
 	return fields
 }
 
+func parseIntOK(value string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
 func parseInt(value string) int {
-	n, _ := strconv.Atoi(strings.TrimSpace(value))
+	n, _ := parseIntOK(value)
 	return n
+}
+
+func parseFloatOK(value string) (float64, bool) {
+	n, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, false
+	}
+	return n, true
 }
 
 func parseFloat(value string) float64 {
-	n, _ := strconv.ParseFloat(strings.TrimSpace(value), 64)
+	n, _ := parseFloatOK(value)
 	return n
 }
 
+func parseInt64OK(value string) (int64, bool) {
+	n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
 func parseInt64(value string) int64 {
-	n, _ := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	n, _ := parseInt64OK(value)
 	return n
 }
 

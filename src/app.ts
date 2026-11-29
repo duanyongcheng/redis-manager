@@ -1,6 +1,6 @@
 import { bindCharts } from "./core/charts";
-import { api, errorMessage, redis, type Connection } from "./core/api";
-import { esc, splitCommandLine } from "./core/format";
+import { api, errorMessage, redis } from "./core/api";
+import { esc, ms, splitCommandLine } from "./core/format";
 import { icon } from "./core/icons";
 import {
   activeCliSession,
@@ -62,15 +62,21 @@ import {
   updateStringDraft,
   type NewKeyDraft,
 } from "./views/browser";
-import { cliView } from "./views/cli";
-import { connectionDialog, connectionsView, editorDraft, type EditorDraft } from "./views/connections";
+import { cliGuardHtml, cliView } from "./views/cli";
+import {
+  cloneEditorDraft,
+  connectionDialog,
+  connectionsView,
+  draftConnection,
+  editorDraft,
+  type EditorDraft,
+} from "./views/connections";
 import { monitorView } from "./views/monitor";
-import { overviewView, setWindowSize } from "./views/overview";
+import { overviewView } from "./views/overview";
 import { settingsView } from "./views/settings";
 import { confirmModal, instanceHead, palette, paletteList, sidebar, statusbar, tabs, toasts, topbar } from "./ui/shell";
 
 interface LocalUi {
-  windowSize: string;
   testResult: { kind: "ok" | "err" | "info"; text: string } | null;
   draft: EditorDraft | null;
   editor: ViewState["connectionEditor"];
@@ -80,7 +86,6 @@ interface LocalUi {
 }
 
 const ui: LocalUi = {
-  windowSize: "45",
   testResult: null,
   draft: null,
   editor: null,
@@ -137,8 +142,10 @@ function parseCleanFragment(html: string): HTMLDivElement {
 
 /**
  * Lightweight chrome-only patch for background 4s metric polling while the user
- * is working in Browser, CLI, or Settings. Leaves `.content` completely untouched
- * so large key lists, previews, text selections, and form drafts never flicker.
+ * is working in Browser, CLI, Connections, or Settings. Leaves `.content`
+ * intact so large key lists, previews, text selections, connection row actions,
+ * and form drafts never flicker; on Connections it patches live row status,
+ * version, latency, and error cells in place.
  */
 function updateMetricsChrome(s: ViewState) {
   const conn = currentConnection();
@@ -185,6 +192,47 @@ function updateMetricsChrome(s: ViewState) {
   const freshTabs = parseCleanFragment(tabs(s)).firstElementChild as HTMLElement | null;
   if (liveTabs && freshTabs && liveTabs.outerHTML !== freshTabs.outerHTML) {
     liveTabs.replaceWith(freshTabs);
+  }
+
+  if (s.page === "connections") {
+    const byId = new Map(s.connections.map((c) => [c.id, c]));
+    root.querySelectorAll<HTMLElement>(".conn-table .conn-row[data-conn]").forEach((row) => {
+      const c = byId.get(row.dataset.conn ?? "");
+      if (!c) return;
+      const stateTone = c.status === "on" ? "on" : c.status === "warn" ? "warn" : "off";
+      const stateText = c.status === "on" ? "已连接" : c.status === "warn" ? "不稳定" : "未连接";
+      const stateEl = row.querySelector<HTMLElement>(".conn-state");
+      if (stateEl) {
+        const nextClass = `conn-state ${stateTone}`;
+        if (stateEl.className !== nextClass) stateEl.className = nextClass;
+        const nextHtml = `<span class="status-dot ${stateTone}"></span>${stateText}`;
+        if (stateEl.innerHTML !== nextHtml) stateEl.innerHTML = nextHtml;
+      }
+      const cells = row.querySelectorAll<HTMLElement>(".cr-cell");
+      const versionEl = cells[1];
+      const nextVersion = c.version || "—";
+      if (versionEl && versionEl.textContent !== nextVersion) {
+        versionEl.textContent = nextVersion;
+      }
+      const latencyEl = cells[2];
+      const nextLatency = c.latencyMs ? ms(c.latencyMs) : "—";
+      if (latencyEl && latencyEl.textContent !== nextLatency) {
+        latencyEl.textContent = nextLatency;
+      }
+      const errEl = row.querySelector<HTMLElement>(".cr-error");
+      if (c.error) {
+        if (errEl) {
+          if (errEl.textContent !== c.error) errEl.textContent = c.error;
+        } else {
+          const span = document.createElement("span");
+          span.className = "cr-error mono";
+          span.textContent = c.error;
+          row.appendChild(span);
+        }
+      } else if (errEl) {
+        errEl.remove();
+      }
+    });
   }
 
   const liveStatus = root.querySelector<HTMLElement>(".statusbar");
@@ -452,7 +500,7 @@ function render(kind: ChangeKind = "full") {
   if (
     kind === "metrics" &&
     !firstPaint &&
-    (s.page === "browser" || s.page === "cli" || s.page === "settings") &&
+    (s.page === "browser" || s.page === "cli" || s.page === "connections" || s.page === "settings") &&
     !s.paletteOpen &&
     !s.connectionEditor &&
     !s.confirm &&
@@ -586,25 +634,6 @@ function readDraft(): EditorDraft {
   });
   ui.draft = draft;
   return draft;
-}
-
-function draftConnection(draft: EditorDraft): Connection {
-  return {
-    id: draft.id,
-    name: draft.name,
-    group: draft.group,
-    host: draft.host,
-    port: draft.port || 6379,
-    db: Number.isFinite(draft.db) && draft.db >= 0 ? draft.db : 0,
-    mode: draft.mode,
-    username: draft.username ?? "",
-    tls: Boolean(draft.tls),
-    tlsSkipVerify: Boolean(draft.tls && draft.tlsSkipVerify),
-    readOnly: Boolean(draft.readOnly),
-    color: draft.color,
-    seedNodes: draft.seedNodes ?? "",
-    sentinelMaster: draft.sentinelMaster ?? "",
-  };
 }
 
 function readNewKeyDraft(): NewKeyDraft | null {
@@ -748,23 +777,7 @@ function openCloneEditor(id: string) {
   if (!src) return;
   const editor = { mode: "new" as const };
   ui.editor = editor;
-  ui.draft = {
-    id: `conn-${Date.now().toString(36)}`,
-    name: `${src.name || `${src.host}:${src.port}`} (副本)`,
-    group: src.group,
-    host: src.host,
-    port: src.port,
-    db: src.db,
-    mode: src.mode,
-    username: src.username ?? "",
-    tls: Boolean(src.tls),
-    tlsSkipVerify: Boolean(src.tlsSkipVerify),
-    readOnly: Boolean(src.readOnly),
-    color: src.color,
-    seedNodes: src.seedNodes ?? "",
-    sentinelMaster: src.sentinelMaster ?? "",
-    password: "",
-  };
+  ui.draft = cloneEditorDraft(src);
   ui.testResult = null;
   testRequest += 1;
   patch({ connectionEditor: editor });
@@ -910,10 +923,6 @@ const actions: Record<string, () => void | Promise<void>> = {
   },
   "new-cli-session": () => addCliSession(),
   "cli-clear": () => clearCliLog(),
-  "delete-connection": () => {
-    const id = state.connections.find((c) => c.id === (state as ViewState & { _id?: string })._id)?.id;
-    if (id) void deleteConnection(id);
-  },
   "reset-settings": () => {
     confirmDialog({
       title: "恢复默认设置",
@@ -1039,9 +1048,8 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (segValue?.dataset.segAction === "window" && segValue.dataset.segValue) {
-    ui.windowSize = segValue.dataset.segValue;
-    setWindowSize(state, ui.windowSize);
-    render();
+    const nextSize = Number(segValue.dataset.segValue);
+    if (Number.isFinite(nextSize) && nextSize > 0) patch({ windowSize: nextSize });
     return;
   }
   const sampleRow = closest<HTMLElement>(target, "[data-sample]");
@@ -1092,6 +1100,7 @@ document.addEventListener("click", (event) => {
       input.value = fill.dataset.fill;
       input.focus();
       saveDraft();
+      syncCliGuard(input.value);
     }
     return;
   }
@@ -1209,6 +1218,7 @@ document.addEventListener("input", (event) => {
   if (target.id === "cli-input") {
     const session = activeCliSession();
     if (session) session.input = target.value;
+    syncCliGuard(target.value);
     return;
   }
   if (target.id === "key-pattern") {
@@ -1268,6 +1278,7 @@ document.addEventListener("submit", (event) => {
     const value = input.value;
     input.value = "";
     delete input.dataset.hist;
+    syncCliGuard("");
     void runCli(value);
     return;
   }
@@ -1400,6 +1411,7 @@ document.addEventListener("keydown", (event) => {
         const value = input.value;
         input.value = "";
         delete input.dataset.hist;
+        syncCliGuard("");
         void runCli(value);
       }
       return;
@@ -1415,6 +1427,7 @@ document.addEventListener("keydown", (event) => {
         words[words.length - 1] = candidate;
         input.value = `${words.join(" ")} `;
         if (session) session.input = input.value;
+        syncCliGuard(input.value);
       }
       return;
     }
@@ -1498,12 +1511,27 @@ function saveDraft() {
   if (owner) owner.input = input.value;
 }
 
+function syncCliGuard(line: string) {
+  const slot = root.querySelector<HTMLElement>("#cli-guard");
+  if (!slot) return;
+  const conn = currentConnection();
+  const session = activeCliSession();
+  if (!conn || !session) {
+    slot.innerHTML = "";
+    return;
+  }
+  const effectiveReadOnly = Boolean(conn.readOnly || session.readOnly);
+  const next = cliGuardHtml(line, effectiveReadOnly, Boolean(conn.readOnly));
+  if (slot.innerHTML !== next) slot.innerHTML = next;
+}
+
 function recall(input: HTMLInputElement, session: { history: string[]; input?: string }, step: -1 | 1) {
   const index = Number(input.dataset.hist ?? session.history.length);
   const next = step === -1 ? Math.max(0, index - 1) : Math.min(session.history.length, index + 1);
   input.dataset.hist = String(next);
   input.value = session.history[next] ?? "";
   session.input = input.value;
+  syncCliGuard(input.value);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1534,7 +1562,6 @@ async function boot() {
     notify();
   }
   const params = new URLSearchParams(location.search);
-  setWindowSize(state, ui.windowSize);
   const schemeParam = params.get("scheme");
   if (isScheme(schemeParam)) settings.patch({ scheme: schemeParam });
   const page = params.get("page") as PageId | null;

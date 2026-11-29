@@ -3,6 +3,7 @@
  */
 import assert from "node:assert/strict";
 import type { Connection, KeyPage, OverviewSnapshot, RedisValue, Service } from "../src/core/api";
+import { BLOCKING_COMMANDS, cliCommandGuard, isWriteCommand, writeCommands } from "../src/core/format";
 import type { KeyTarget } from "../src/core/store";
 
 type MockRedis = Pick<
@@ -780,6 +781,189 @@ await test("selectKey resets preview mode and invalidates in-flight writes durin
   write.resolve();
   await saving;
   assert.deepEqual(state.value?.hash, { source: "fresh" });
+});
+
+await test("CLI write and blocking command guards match Go cli.go rules", async () => {
+  const synced27 = [
+    "debug", "delex", "discard", "exec", "failover",
+    "hexpire", "hexpireat", "hgetdel", "hgetex", "hpersist", "hpexpire", "hpexpireat", "hsetex",
+    "monitor", "msetex", "multi", "pfdebug", "reset", "restore-asking",
+    "select", "spublish", "unwatch", "watch", "xackdel", "xdelex", "xsetid", "zrangestore",
+  ];
+  for (const cmd of synced27) {
+    assert.equal(writeCommands.has(cmd), true, `writeCommands includes ${cmd}`);
+    assert.equal(isWriteCommand(cmd.toUpperCase()), true, `isWriteCommand("${cmd.toUpperCase()}") is true`);
+    assert.equal(isWriteCommand(`${cmd} arg1 arg2`), true, `isWriteCommand("${cmd} arg1 arg2") is true`);
+  }
+
+  const rm02Intercepted = [
+    "subscribe", "psubscribe", "ssubscribe", "sync", "psync", "hello", "quit", "wait", "waitaof",
+  ];
+  const baseIntercepted = ["keys", "monitor", "select", "shutdown", "debug"];
+  const allIntercepted = [...baseIntercepted, ...rm02Intercepted];
+  assert.equal(BLOCKING_COMMANDS.size, allIntercepted.length, "BLOCKING_COMMANDS has exact 14 unconditionally intercepted commands");
+  assert.equal(BLOCKING_COMMANDS.has("script"), false, "SCRIPT is guarded by read-only mode, not unconditionally blocked");
+  for (const cmd of allIntercepted) {
+    assert.equal(BLOCKING_COMMANDS.has(cmd), true, `BLOCKING_COMMANDS includes ${cmd}`);
+    assert.deepEqual(cliCommandGuard(`${cmd.toUpperCase()} foo`, false), { kind: "blocked", command: cmd.toUpperCase() });
+    assert.deepEqual(cliCommandGuard(`${cmd.toUpperCase()} foo`, true), { kind: "blocked", command: cmd.toUpperCase() });
+  }
+  for (const cmd of rm02Intercepted) {
+    assert.equal(writeCommands.has(cmd), true, `writeCommands includes RM-02 command ${cmd}`);
+    assert.equal(isWriteCommand(cmd), true, `isWriteCommand("${cmd}") is true`);
+  }
+
+  // SCRIPT: always treated as write/mutating (matching Go cli.go)
+  for (const line of ["SCRIPT", "SCRIPT EXISTS abc", "SCRIPT SHOW abc", "SCRIPT HELP", "SCRIPT LOAD 'return 1'", "SCRIPT FLUSH"]) {
+    assert.equal(isWriteCommand(line), true, `${line} is mutating`);
+  }
+  assert.deepEqual(cliCommandGuard("SCRIPT EXISTS abc", true), { kind: "readonly", command: "SCRIPT" });
+  assert.equal(cliCommandGuard("SCRIPT EXISTS abc", false), null);
+
+  // MODULE: only LIST and HELP are read-only
+  assert.equal(isWriteCommand("MODULE LIST"), false);
+  assert.equal(isWriteCommand("MODULE HELP"), false);
+  assert.equal(isWriteCommand("MODULE"), true);
+  assert.equal(isWriteCommand("MODULE LOAD /tmp/mod.so"), true);
+  assert.equal(isWriteCommand("MODULE UNLOAD mod"), true);
+  assert.deepEqual(cliCommandGuard("MODULE LOAD mod.so", true), { kind: "readonly", command: "MODULE LOAD" });
+  assert.equal(cliCommandGuard("MODULE LIST", true), null);
+
+  // GEORADIUS / GEORADIUSBYMEMBER / SORT store variants
+  assert.equal(isWriteCommand("GEORADIUS sicily 15 37 200 km"), false);
+  assert.equal(isWriteCommand("GEORADIUS sicily 15 37 200 km STORE dest"), true);
+  assert.equal(isWriteCommand("GEORADIUS sicily 15 37 200 km storedist dest"), true);
+  assert.equal(isWriteCommand("GEORADIUSBYMEMBER sicily Palermo 200 km"), false);
+  assert.equal(isWriteCommand("GEORADIUSBYMEMBER sicily Palermo 200 km StOrE dest"), true);
+  assert.equal(isWriteCommand("GEORADIUSBYMEMBER sicily Palermo 200 km STOREDIST dest"), true);
+  assert.equal(isWriteCommand("SORT mylist"), false);
+  assert.equal(isWriteCommand("SORT mylist STORE out"), true);
+
+  // CLIENT: trackinginfo removed; only Go's 6 read-only subcommands allowed
+  for (const sub of ["list", "getname", "id", "info", "getredir", "help"]) {
+    assert.equal(isWriteCommand(`CLIENT ${sub}`), false, `CLIENT ${sub} is read-only`);
+  }
+  assert.equal(isWriteCommand("CLIENT TRACKINGINFO"), true, "CLIENT TRACKINGINFO is treated as mutating like Go");
+  assert.equal(isWriteCommand("CLIENT SETNAME foo"), true);
+  assert.equal(isWriteCommand("CLIENT"), true);
+
+  // LATENCY: only LATENCY RESET is mutating
+  assert.equal(isWriteCommand("LATENCY"), false);
+  assert.equal(isWriteCommand("LATENCY LATEST"), false);
+  assert.equal(isWriteCommand("LATENCY DOCTOR"), false);
+  assert.equal(isWriteCommand("LATENCY HISTORY command"), false);
+  assert.equal(isWriteCommand("LATENCY RESET"), true);
+  assert.equal(isWriteCommand("latency reset event"), true);
+  assert.deepEqual(cliCommandGuard("LATENCY RESET", true), { kind: "readonly", command: "LATENCY RESET" });
+  assert.equal(cliCommandGuard("LATENCY LATEST", true), null);
+
+  // Missing subcommands for subcommand-guarded commands (other than latency) return true
+  for (const cmd of ["config", "client", "slowlog", "memory", "cluster", "acl", "function", "pubsub", "xinfo", "object", "module"]) {
+    assert.equal(isWriteCommand(cmd), true, `bare ${cmd} without subcommand is treated as mutating`);
+    assert.equal(isWriteCommand([`  ${cmd.toUpperCase()}  `]), true);
+  }
+  assert.equal(isWriteCommand("ACL LOG"), false);
+  assert.equal(isWriteCommand("ACL LOG 10"), false);
+  assert.equal(isWriteCommand("ACL LOG RESET"), true);
+  assert.equal(isWriteCommand(["  CONFIG ", " GET ", "save"]), false);
+  assert.equal(isWriteCommand("CONFIG SET save ''"), true);
+  assert.deepEqual(cliCommandGuard("CONFIG SET save ''", true), { kind: "readonly", command: "CONFIG SET" });
+
+  // Safe read commands and empty inputs
+  for (const line of ["", "   ", "PING", "GET foo", "INFO server", "DBSIZE", "SCAN 0 MATCH * COUNT 10", "SLOWLOG GET 5", "MEMORY USAGE k", "CLUSTER INFO", "FUNCTION LIST", "PUBSUB CHANNELS", "XINFO STREAM s", "OBJECT ENCODING k"]) {
+    assert.equal(isWriteCommand(line), false, `read-only line: "${line}"`);
+    assert.equal(cliCommandGuard(line, true), null, `no guard for: "${line}"`);
+  }
+});
+
+await test("settings clamps maxValueBytes at 4 MiB and drops removed dead settings", async () => {
+  const { DEFAULT_SETTINGS, settings } = await import("../src/theme/settings");
+  assert.equal("maskSecrets" in DEFAULT_SETTINGS, false);
+  assert.equal("language" in DEFAULT_SETTINGS, false);
+  settings.patch({ maxValueBytes: 32 * 1024 * 1024 });
+  assert.equal(settings.get("maxValueBytes"), 4 * 1024 * 1024);
+  settings.patch({ maxValueBytes: 8 * 1024 * 1024 });
+  assert.equal(settings.get("maxValueBytes"), 4 * 1024 * 1024);
+  settings.patch({ maxValueBytes: 512 * 1024 });
+  assert.equal(settings.get("maxValueBytes"), 512 * 1024);
+  settings.reset();
+  assert.equal(settings.get("maxValueBytes"), DEFAULT_SETTINGS.maxValueBytes);
+});
+
+await test("sentinel auth fields and keychain local-fallback badge wire cleanly in connection views", async () => {
+  const { cloneEditorDraft, connectionDialog, connectionsView, draftConnection, editorDraft } = await import("../src/views/connections");
+
+  const sentinelConn: Connection = {
+    id: "sent-1",
+    name: "Sentinel Prod",
+    group: "Production",
+    host: "10.0.0.10",
+    port: 26379,
+    db: 0,
+    mode: "sentinel",
+    username: "app-user",
+    tls: true,
+    tlsSkipVerify: false,
+    readOnly: false,
+    seedNodes: "10.0.0.10:26379,10.0.0.11:26379",
+    sentinelMaster: "mymaster",
+    sentinelUsername: "sentinel-acl",
+    sentinelPassword: "must-never-leak-into-draft",
+    credentialStore: "local",
+  };
+  state.connections = [{ ...sentinelConn, status: "on", version: "7.2.4", latencyMs: 1.5 }];
+
+  // Edit draft preserves sentinelUsername and always clears sentinelPassword/password.
+  state.connectionEditor = { mode: "edit", id: "sent-1" };
+  const editDraft = editorDraft(state);
+  assert.equal(editDraft.sentinelUsername, "sentinel-acl");
+  assert.equal(editDraft.sentinelPassword, "");
+  assert.equal(editDraft.password, "");
+
+  // Clone draft copies sentinelUsername/sentinelMaster, clears secrets, and omits credentialStore.
+  const cloned = cloneEditorDraft(sentinelConn);
+  assert.equal(cloned.sentinelMaster, "mymaster");
+  assert.equal(cloned.sentinelUsername, "sentinel-acl");
+  assert.equal(cloned.sentinelPassword, "");
+  assert.equal(cloned.password, "");
+  assert.equal("credentialStore" in cloned, false);
+
+  // draftConnection carries sentinelUsername and sentinelPassword without credentialStore.
+  const built = draftConnection({ ...editDraft, sentinelUsername: "ops-sentinel", sentinelPassword: "s-secret" });
+  assert.equal(built.sentinelUsername, "ops-sentinel");
+  assert.equal(built.sentinelPassword, "s-secret");
+  assert.equal("credentialStore" in built, false);
+
+  // connectionDialog shows Sentinel auth inputs in sentinel mode and hides them in standalone/cluster.
+  const editHtml = connectionDialog(state, editDraft, null);
+  assert.equal(editHtml.includes('id="cf-sentinelUsername"'), true);
+  assert.equal(editHtml.includes('placeholder="留空表示无用户名或默认用户"'), true);
+  assert.equal(editHtml.includes('id="cf-sentinelPassword"'), true);
+  assert.equal(editHtml.includes('placeholder="留空表示不修改"'), true);
+
+  state.connectionEditor = { mode: "new" };
+  const newSentinelHtml = connectionDialog(state, { ...editorDraft(state), mode: "sentinel" }, null);
+  assert.equal(newSentinelHtml.includes('id="cf-sentinelPassword"'), true);
+  assert.equal(newSentinelHtml.includes('placeholder="可选"'), true);
+
+  const standaloneHtml = connectionDialog(state, { ...editorDraft(state), mode: "standalone" }, null);
+  assert.equal(standaloneHtml.includes("cf-sentinelUsername"), false);
+  assert.equal(standaloneHtml.includes("cf-sentinelPassword"), false);
+
+  // RM-11 fallback badge renders only when credentialStorage === "keychain" && credentialStore === "local".
+  state.credentialStorage = "keychain";
+  const fallbackHtml = connectionsView(state);
+  assert.equal(
+    fallbackHtml.includes('<span class="badge warn" title="系统钥匙串写入失败，已降级为本地 AES-256-GCM 加密保存">本地降级</span>'),
+    true,
+  );
+
+  state.credentialStorage = "local";
+  assert.equal(connectionsView(state).includes("本地降级"), false);
+
+  state.credentialStorage = "keychain";
+  state.connections = [{ ...sentinelConn, credentialStore: "keychain", status: "on", version: "7.2.4", latencyMs: 1.5 }];
+  assert.equal(connectionsView(state).includes("本地降级"), false);
 });
 
 console.log(`Async state regressions: ${passed} passed, ${failed} failed.`);

@@ -25,6 +25,32 @@ type masterMonitorSample struct {
 	clients []RedisClient
 }
 
+func forEachMasterSample[T any](
+	ctx context.Context,
+	cc *redis.ClusterClient,
+	collect func(context.Context, *redis.Client) (T, error),
+	addrOf func(T) string,
+) ([]T, error) {
+	var mu sync.Mutex
+	var samples []T
+	if err := cc.ForEachMaster(ctx, func(mCtx context.Context, master *redis.Client) error {
+		sample, err := collect(mCtx, master)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		samples = append(samples, sample)
+		mu.Unlock()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	sort.Slice(samples, func(i, j int) bool {
+		return addrOf(samples[i]) < addrOf(samples[j])
+	})
+	return samples, nil
+}
+
 // GetMetrics returns a lightweight INFO snapshot for the status bar.
 func (s *RedisService) GetMetrics(connID string, db int) (ServerMetrics, error) {
 	client, err := s.clientFor(connID, db)
@@ -35,24 +61,21 @@ func (s *RedisService) GetMetrics(connID string, db int) (ServerMetrics, error) 
 	defer cancel()
 
 	if cc, ok := client.(*redis.ClusterClient); ok {
-		var mu sync.Mutex
-		var samples []masterInfoSample
-		if err := cc.ForEachMaster(ctx, func(mCtx context.Context, master *redis.Client) error {
+		samples, err := forEachMasterSample(ctx, cc, func(mCtx context.Context, master *redis.Client) (masterInfoSample, error) {
 			info, infoErr := master.Info(mCtx, "server", "stats", "clients", "memory", "keyspace").Result()
 			if infoErr != nil {
-				return infoErr
+				return masterInfoSample{}, infoErr
 			}
-			mu.Lock()
-			samples = append(samples, masterInfoSample{
+			return masterInfoSample{
 				addr:   master.Options().Addr,
 				fields: parseInfo(info),
-			})
-			mu.Unlock()
-			return nil
-		}); err != nil {
+			}, nil
+		}, func(sample masterInfoSample) string {
+			return sample.addr
+		})
+		if err != nil {
 			return ServerMetrics{}, err
 		}
-		sort.Slice(samples, func(i, j int) bool { return samples[i].addr < samples[j].addr })
 		return aggregateClusterMetrics(samples), nil
 	}
 
@@ -68,10 +91,11 @@ func buildServerMetrics(fields map[string]string) ServerMetrics {
 		RedisVersion:     fields["redis_version"],
 		OpsPerSec:        parseFloat(fields["instantaneous_ops_per_sec"]),
 		ConnectedClients: parseInt(fields["connected_clients"]),
-		UsedMemoryBytes:  parseInt64(fields["used_memory"]),
 	}
-	if metrics.UsedMemoryBytes == 0 && fields["used_memory"] != "" {
-		metrics.UsedMemoryBytes = int64(parseFloat(fields["used_memory"]))
+	if usedMem, ok := parseInt64OK(fields["used_memory"]); ok {
+		metrics.UsedMemoryBytes = usedMem
+	} else if usedFloat, ok := parseFloatOK(fields["used_memory"]); ok {
+		metrics.UsedMemoryBytes = int64(usedFloat)
 	}
 	for _, ks := range parseKeyspaces(fields) {
 		metrics.KeyCount += ks.Keys
@@ -109,26 +133,23 @@ func (s *RedisService) GetOverview(connID string, db int) (OverviewSnapshot, err
 	defer cancel()
 
 	if cc, ok := client.(*redis.ClusterClient); ok {
-		var mu sync.Mutex
-		var samples []masterInfoSample
-		if err := cc.ForEachMaster(ctx, func(mCtx context.Context, master *redis.Client) error {
+		samples, err := forEachMasterSample(ctx, cc, func(mCtx context.Context, master *redis.Client) (masterInfoSample, error) {
 			start := time.Now()
 			info, infoErr := master.Info(mCtx, "server", "stats", "clients", "memory", "keyspace", "commandstats", "replication").Result()
 			if infoErr != nil {
-				return infoErr
+				return masterInfoSample{}, infoErr
 			}
-			mu.Lock()
-			samples = append(samples, masterInfoSample{
+			return masterInfoSample{
 				addr:      master.Options().Addr,
 				latencyMS: elapsedMS(start),
 				fields:    parseInfo(info),
-			})
-			mu.Unlock()
-			return nil
-		}); err != nil {
+			}, nil
+		}, func(sample masterInfoSample) string {
+			return sample.addr
+		})
+		if err != nil {
 			return OverviewSnapshot{}, err
 		}
-		sort.Slice(samples, func(i, j int) bool { return samples[i].addr < samples[j].addr })
 		return aggregateClusterOverview(samples, time.Now().UnixMilli()), nil
 	}
 
@@ -161,6 +182,7 @@ func buildOverviewSnapshot(fields map[string]string, latencyMS float64, atMs int
 var clusterSummedInfoCounters = []string{
 	"blocked_clients",
 	"used_memory",
+	"total_commands_processed",
 	"total_net_input_bytes",
 	"total_net_output_bytes",
 	"evicted_keys",
@@ -169,6 +191,33 @@ var clusterSummedInfoCounters = []string{
 	"keyspace_misses",
 	"total_connections_received",
 	"rejected_connections",
+}
+
+var clusterOmittedSingleNodeInfoKeys = map[string]bool{
+	"run_id":                  true,
+	"uptime_in_seconds":       true,
+	"uptime_in_days":          true,
+	"used_memory_human":       true,
+	"used_memory_rss":         true,
+	"used_memory_rss_human":   true,
+	"used_memory_peak":        true,
+	"used_memory_peak_human":  true,
+	"used_memory_lua":         true,
+	"used_memory_lua_human":   true,
+	"mem_fragmentation_ratio": true,
+	"connected_slaves":        true,
+}
+
+func isIndexedInfoKey(key, prefix string) bool {
+	if !strings.HasPrefix(key, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(key, prefix)
+	if rest == "" {
+		return false
+	}
+	n, err := strconv.Atoi(rest)
+	return err == nil && n >= 0
 }
 
 func aggregateClusterOverview(samples []masterInfoSample, atMs int64) OverviewSnapshot {
@@ -183,10 +232,8 @@ func aggregateClusterOverview(samples []masterInfoSample, atMs int64) OverviewSn
 
 	mergedInfo := make(map[string]string, len(samples[0].fields)+8)
 	for k, v := range samples[0].fields {
-		if strings.HasPrefix(k, "db") {
-			if _, err := strconv.Atoi(strings.TrimPrefix(k, "db")); err == nil {
-				continue
-			}
+		if isIndexedInfoKey(k, "db") || isIndexedInfoKey(k, "slave") || clusterOmittedSingleNodeInfoKeys[k] {
+			continue
 		}
 		mergedInfo[k] = v
 	}
@@ -215,8 +262,7 @@ func aggregateClusterOverview(samples []masterInfoSample, atMs int64) OverviewSn
 		connectedClients += parseInt(sample.fields["connected_clients"])
 		usedMemoryBytes += parseInt64(sample.fields["used_memory"])
 
-		mMax := parseInt64(sample.fields["maxmemory"])
-		if mMax <= 0 {
+		if mMax, ok := parseInt64OK(sample.fields["maxmemory"]); !ok || mMax <= 0 {
 			allHaveMaxMemory = false
 		} else {
 			sumMaxMemory += mMax
@@ -323,13 +369,11 @@ func (s *RedisService) GetMonitorSnapshot(connID string, db int) (MonitorSnapsho
 	if cc, ok := client.(*redis.ClusterClient); ok {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		var mu sync.Mutex
-		var samples []masterMonitorSample
-		if err := cc.ForEachMaster(ctx, func(mCtx context.Context, master *redis.Client) error {
+		samples, err := forEachMasterSample(ctx, cc, func(mCtx context.Context, master *redis.Client) (masterMonitorSample, error) {
 			start := time.Now()
 			info, infoErr := master.Info(mCtx, "server", "stats", "clients", "memory", "keyspace", "commandstats", "replication").Result()
 			if infoErr != nil {
-				return infoErr
+				return masterMonitorSample{}, infoErr
 			}
 			sample := masterMonitorSample{
 				info: masterInfoSample{
@@ -344,14 +388,13 @@ func (s *RedisService) GetMonitorSnapshot(connID string, db int) (MonitorSnapsho
 			if raw, rawErr := master.Do(mCtx, "CLIENT", "LIST").Result(); rawErr == nil {
 				sample.clients = parseClients(fmt.Sprint(raw))
 			}
-			mu.Lock()
-			samples = append(samples, sample)
-			mu.Unlock()
-			return nil
-		}); err != nil {
+			return sample, nil
+		}, func(sample masterMonitorSample) string {
+			return sample.info.addr
+		})
+		if err != nil {
 			return MonitorSnapshot{}, err
 		}
-		sort.Slice(samples, func(i, j int) bool { return samples[i].info.addr < samples[j].info.addr })
 		return aggregateClusterMonitor(samples, time.Now().UnixMilli()), nil
 	}
 
@@ -375,7 +418,7 @@ func aggregateClusterMonitor(samples []masterMonitorSample, atMs int64) MonitorS
 	infoSamples := make([]masterInfoSample, 0, len(samples))
 	var mergedSlowlog []SlowlogEntry
 	var mergedClients []RedisClient
-	var mergedReplicas []ReplicaSnapshot
+	mergedReplicas := make([]ReplicaSnapshot, 0)
 
 	for _, sample := range samples {
 		infoSamples = append(infoSamples, sample.info)
@@ -421,6 +464,13 @@ func aggregateClusterMonitor(samples []masterMonitorSample, atMs int64) MonitorS
 
 	overview := aggregateClusterOverview(infoSamples, atMs)
 	replication := parseReplication(overview.Info)
+	if replication.Role == "" && len(samples) > 0 {
+		if role := samples[0].info.fields["role"]; role != "" {
+			replication.Role = role
+		} else {
+			replication.Role = "master"
+		}
+	}
 	replication.Replicas = mergedReplicas
 
 	return MonitorSnapshot{

@@ -391,63 +391,142 @@ export function htmlPreviewDocument(value: string | null | undefined): string {
   return `<!doctype html><html><head><meta charset="utf-8">${csp}${fragmentStyle}</head><body>${safe}</body></html>`;
 }
 
+/**
+ * Write/mutating Redis commands mirrored from Go `cli.go` (`writeCommands`)
+ * plus the connection-hijacking / blocking commands intercepted by the server.
+ */
 export const writeCommands = new Set([
-  "append", "auth", "bgrewriteaof", "bgsave", "config", "del", "flushall", "flushdb", "hdel", "hset", "hmset",
-  "incr", "incrby", "lpop", "lpush", "lrem", "lset", "ltrim", "mset", "persist", "pexpire", "rename", "rpop",
-  "rpush", "sadd", "set", "setex", "srem", "sunionstore", "unlink", "xadd", "xdel", "xtrim", "zadd", "zrem",
+  // Strings
+  "set", "setnx", "setex", "psetex", "setrange", "setbit", "getset", "getdel", "getex",
+  "mset", "msetnx", "msetex", "append", "incr", "incrby", "incrbyfloat", "decr", "decrby", "delex",
+
+  // Generic / Keyspace / DB
+  "del", "unlink", "expire", "pexpire", "expireat", "pexpireat", "persist",
+  "rename", "renamenx", "copy", "move", "restore", "restore-asking", "migrate",
+  "flushdb", "flushall", "swapdb",
+
+  // Hashes
+  "hset", "hsetnx", "hmset", "hdel", "hincrby", "hincrbyfloat",
+  "hexpire", "hpexpire", "hexpireat", "hpexpireat", "hpersist", "hgetdel", "hgetex", "hsetex",
+
+  // Lists
+  "lpush", "lpushx", "rpush", "rpushx", "lpop", "rpop", "blpop", "brpop",
+  "rpoplpush", "brpoplpush", "lmove", "blmove", "lmpop", "blmpop",
+  "lset", "linsert", "lrem", "ltrim",
+
+  // Sets
+  "sadd", "srem", "spop", "smove", "sinterstore", "sunionstore", "sdiffstore",
+
+  // Sorted Sets
+  "zadd", "zrem", "zincrby", "zpopmin", "zpopmax", "bzpopmin", "bzpopmax", "zmpop", "bzmpop",
+  "zremrangebyrank", "zremrangebyscore", "zremrangebylex",
+  "zrangestore", "zinterstore", "zunionstore", "zdiffstore",
+
+  // Streams
+  "xadd", "xdel", "xdelex", "xackdel", "xtrim", "xack", "xclaim", "xautoclaim", "xgroup", "xsetid",
+
+  // HyperLogLog / Bitmap / Geo
+  "pfadd", "pfmerge", "pfdebug", "bitop", "bitfield", "geoadd", "geosearchstore",
+
+  // Scripting / Functions
+  "eval", "evalsha", "fcall", "script",
+
+  // Pub/Sub
+  "publish", "spublish", "subscribe", "psubscribe", "ssubscribe",
+
+  // Server / Persistence / Replication / Connection
+  "bgrewriteaof", "bgsave", "save", "replicaof", "slaveof", "failover",
+  "auth", "select", "shutdown", "debug", "monitor",
+  "multi", "exec", "discard", "watch", "unwatch", "reset",
+  "sync", "psync", "hello", "quit", "wait", "waitaof",
 ]);
 
 const READ_ONLY_SUBCOMMANDS: Record<string, ReadonlySet<string>> = {
   config: new Set(["get", "help"]),
-  client: new Set(["list", "info", "getname", "id", "getredir", "trackinginfo", "help"]),
+  client: new Set(["list", "getname", "id", "info", "getredir", "help"]),
   slowlog: new Set(["get", "len", "help"]),
   memory: new Set(["usage", "stats", "doctor", "malloc-stats", "help"]),
   cluster: new Set([
-    "info", "nodes", "slots", "shards", "slaves", "replicas", "keyslot",
-    "countkeysinslot", "getkeysinslot", "count-failure-reports", "links", "myid", "myshardid", "help",
+    "info", "nodes", "slots", "shards", "keyslot", "countkeysinslot", "getkeysinslot",
+    "myid", "myshardid", "links", "replicas", "slaves", "count-failure-reports", "help",
   ]),
   acl: new Set(["whoami", "list", "users", "getuser", "cat", "log", "dryrun", "genpass", "help"]),
-  object: new Set(["encoding", "freq", "idletime", "refcount", "help"]),
-  script: new Set(["exists", "show", "help"]),
   function: new Set(["list", "dump", "stats", "help"]),
-  pubsub: new Set(["channels", "numpat", "numsub", "shardchannels", "shardnumsub", "help"]),
-  latency: new Set(["latest", "history", "graph", "doctor", "histogram", "help"]),
-  xinfo: new Set(["consumers", "groups", "stream", "help"]),
+  pubsub: new Set(["channels", "numsub", "numpat", "shardchannels", "shardnumsub", "help"]),
+  xinfo: new Set(["stream", "groups", "consumers", "help"]),
+  object: new Set(["encoding", "freq", "idletime", "refcount", "help"]),
+  module: new Set(["list", "help"]),
 };
-
-const EXTRA_WRITE_COMMANDS = new Set([
-  "bitfield", "bitop", "blmove", "blmpop", "blpop", "brpop", "brpoplpush", "bzmpop", "bzpopmax", "bzpopmin",
-  "copy", "decr", "decrby", "eval", "evalsha", "expire", "expireat", "fcall", "geoadd", "geosearchstore",
-  "getdel", "getex", "getset", "hincrby", "hincrbyfloat", "hsetnx", "incrbyfloat", "linsert", "lmove",
-  "lmpop", "lpushx", "migrate", "move", "msetnx", "pexpireat", "pfadd", "pfmerge", "psetex", "publish",
-  "renamenx", "replicaof", "restore", "rpoplpush", "rpushx", "save", "sdiffstore", "setbit", "setnx",
-  "setrange", "shutdown", "sinterstore", "slaveof", "smove", "spop", "swapdb", "xack", "xautoclaim",
-  "xclaim", "xgroup", "zdiffstore", "zincrby", "zinterstore", "zmpop", "zpopmax", "zpopmin",
-  "zremrangebylex", "zremrangebyrank", "zremrangebyscore", "zunionstore",
-]);
 
 export function isWriteCommand(lineOrArgs: string | string[]): boolean {
   const args = Array.isArray(lineOrArgs) ? lineOrArgs : splitCommandLine(String(lineOrArgs ?? ""));
   if (args.length === 0) return false;
-  const cmd = (args[0] ?? "").toLowerCase();
+  const cmd = (args[0] ?? "").trim().toLowerCase();
   if (!cmd) return false;
-  const sub = (args[1] ?? "").toLowerCase();
+  const sub = (args[1] ?? "").trim().toLowerCase();
 
-  if (cmd === "acl" && sub === "log" && (args[2] ?? "").toLowerCase() === "reset") {
+  if (cmd === "acl" && sub === "log" && (args[2] ?? "").trim().toLowerCase() === "reset") {
     return true;
+  }
+  if (cmd === "latency") {
+    return sub === "reset";
   }
   const roSubs = READ_ONLY_SUBCOMMANDS[cmd];
   if (roSubs) {
-    if (!sub) return false;
     return !roSubs.has(sub);
   }
-  if (cmd === "sort") {
-    return args.slice(1).some((arg) => arg.toLowerCase() === "store");
+  if (cmd === "georadius" || cmd === "georadiusbymember") {
+    return args.slice(1).some((arg) => {
+      const lower = arg.trim().toLowerCase();
+      return lower === "store" || lower === "storedist";
+    });
   }
-  return writeCommands.has(cmd) || EXTRA_WRITE_COMMANDS.has(cmd);
+  if (cmd === "sort") {
+    return args.slice(1).some((arg) => arg.trim().toLowerCase() === "store");
+  }
+  return writeCommands.has(cmd);
 }
 
-export const BLOCKING_COMMANDS = new Set(["keys", "monitor", "debug", "script"]);
+/** Commands unconditionally intercepted by Go `cli.go` regardless of read-only mode. */
+export const BLOCKING_COMMANDS = new Set([
+  "keys",
+  "monitor",
+  "select",
+  "shutdown",
+  "debug",
+  "subscribe",
+  "psubscribe",
+  "ssubscribe",
+  "sync",
+  "psync",
+  "hello",
+  "quit",
+  "wait",
+  "waitaof",
+]);
+
+export interface CliCommandGuard {
+  kind: "blocked" | "readonly";
+  command: string;
+}
+
+export function cliCommandGuard(line: string, readOnly: boolean): CliCommandGuard | null {
+  const args = splitCommandLine(String(line ?? ""));
+  if (args.length === 0) return null;
+  const cmd = (args[0] ?? "").trim().toLowerCase();
+  if (!cmd) return null;
+  if (BLOCKING_COMMANDS.has(cmd)) {
+    return { kind: "blocked", command: cmd.toUpperCase() };
+  }
+  if (readOnly && isWriteCommand(args)) {
+    const sub = (args[1] ?? "").trim();
+    const label = sub && (cmd in READ_ONLY_SUBCOMMANDS || cmd === "latency")
+      ? `${cmd} ${sub}`.toUpperCase()
+      : cmd.toUpperCase();
+    return { kind: "readonly", command: label };
+  }
+  return null;
+}
 
 export const COMMAND_SUGGESTIONS = [
   "GET", "SET", "DEL", "EXISTS", "EXPIRE", "TTL", "TYPE", "SCAN", "KEYS", "HGET", "HGETALL", "HSET", "HDEL",

@@ -961,45 +961,6 @@
 .kv-v .icon-btn { margin-left: auto; opacity: 0; }
 .kv-row:hover .kv-v .icon-btn { opacity: 1; }
 
-/* Bar list: a rule per row, the bar is a hairline of the accent. */
-.bar-list { display: flex; flex-direction: column; }
-
-.bar-row {
-  display: grid;
-  grid-template-columns: minmax(72px, 104px) minmax(0, 1fr) 64px;
-  align-items: center;
-  gap: var(--space-3);
-  min-height: 24px;
-  font-size: var(--fs-ui);
-}
-.bar-name {
-  font-family: var(--font-mono);
-  font-size: var(--fs-data);
-  color: var(--fg-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.bar-track {
-  height: 4px;
-  background: var(--bg-sunken);
-  border-radius: 1px;
-  overflow: hidden;
-}
-.bar-track > i {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-  opacity: .85;
-}
-.bar-val {
-  font-family: var(--font-mono);
-  font-size: var(--fs-data);
-  color: var(--fg);
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
 /* Meter used inline inside a data cell. */
 .bar {
   height: 4px;
@@ -1457,13 +1418,6 @@
 .tip-row b { color: var(--fg); font-weight: 500; }
 
 .chart-hit { fill: transparent; cursor: crosshair; }
-
-.spark { display: block; width: 100%; height: 100%; color: var(--accent); overflow: visible; }
-.spark-line { fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linejoin: round; }
-.spark-area { fill: currentColor; opacity: .1; }
-.spark-dot { fill: currentColor; }
-.spark-baseline { stroke: var(--line); stroke-width: 1; }
-.spark-guide { stroke: var(--fg-3); stroke-width: 1; stroke-dasharray: 2 3; }
 
 /* ---------------------------------------------------------- code surfaces */
 .code-box {

@@ -27,7 +27,7 @@ export function connectionsView(s: ViewState): string {
         <span class="cr-cell mono">${esc(c.version || "—")}</span>
         <span class="cr-cell mono">${c.latencyMs ? ms(c.latencyMs) : "—"}</span>
         <span class="cr-cell mono">${esc(modeLabel(c.mode))}</span>
-        <span class="cr-badges">${c.tls ? `<span class="badge ${c.tlsSkipVerify ? "warn" : "ok"}" title="${c.tlsSkipVerify ? "TLS（跳过证书校验）" : "启用 TLS"}">TLS</span>` : ""}${c.username ? `<span class="badge">ACL</span>` : ""}</span>
+        <span class="cr-badges">${c.tls ? `<span class="badge ${c.tlsSkipVerify ? "warn" : "ok"}" title="${c.tlsSkipVerify ? "TLS（跳过证书校验）" : "启用 TLS"}">TLS</span>` : ""}${c.username ? `<span class="badge">ACL</span>` : ""}${s.credentialStorage === "keychain" && c.credentialStore === "local" ? `<span class="badge warn" title="系统钥匙串写入失败，已降级为本地 AES-256-GCM 加密保存">本地降级</span>` : ""}</span>
         <span class="cr-actions">
           <button class="btn sm ghost" data-connect="${esc(c.id)}" ${selected ? "disabled" : ""}>${icon("plug", 11)} ${selected ? "当前" : "切换"}</button>
           <button class="icon-btn" data-action="test-id" data-id="${esc(c.id)}" title="测试连接" aria-label="测试连接">${icon("zap", 13)}</button>
@@ -110,7 +110,13 @@ export function editorDraft(s: ViewState): EditorDraft {
   const editor = s.connectionEditor;
   const existing = editor?.mode === "edit" ? s.connections.find((c) => c.id === editor.id) : null;
   const base: EditorDraft = existing
-    ? { ...existing, tlsSkipVerify: Boolean(existing.tlsSkipVerify), password: "" }
+    ? {
+        ...existing,
+        tlsSkipVerify: Boolean(existing.tlsSkipVerify),
+        sentinelUsername: existing.sentinelUsername ?? "",
+        sentinelPassword: "",
+        password: "",
+      }
     : {
         id: `conn-${Date.now().toString(36)}`,
         name: "",
@@ -125,9 +131,54 @@ export function editorDraft(s: ViewState): EditorDraft {
         username: "",
         seedNodes: "",
         sentinelMaster: "",
+        sentinelUsername: "",
+        sentinelPassword: "",
         password: "",
       };
   return base;
+}
+
+export function cloneEditorDraft(src: Connection): EditorDraft {
+  return {
+    id: `conn-${Date.now().toString(36)}`,
+    name: `${src.name || `${src.host}:${src.port}`} (副本)`,
+    group: src.group,
+    host: src.host,
+    port: src.port,
+    db: src.db,
+    mode: src.mode,
+    username: src.username ?? "",
+    tls: Boolean(src.tls),
+    tlsSkipVerify: Boolean(src.tlsSkipVerify),
+    readOnly: Boolean(src.readOnly),
+    color: src.color,
+    seedNodes: src.seedNodes ?? "",
+    sentinelMaster: src.sentinelMaster ?? "",
+    sentinelUsername: src.sentinelUsername ?? "",
+    sentinelPassword: "",
+    password: "",
+  };
+}
+
+export function draftConnection(draft: EditorDraft): Connection {
+  return {
+    id: draft.id,
+    name: draft.name,
+    group: draft.group,
+    host: draft.host,
+    port: draft.port || 6379,
+    db: Number.isFinite(draft.db) && draft.db >= 0 ? draft.db : 0,
+    mode: draft.mode,
+    username: draft.username ?? "",
+    tls: Boolean(draft.tls),
+    tlsSkipVerify: Boolean(draft.tls && draft.tlsSkipVerify),
+    readOnly: Boolean(draft.readOnly),
+    color: draft.color,
+    seedNodes: draft.seedNodes ?? "",
+    sentinelMaster: draft.sentinelMaster ?? "",
+    sentinelUsername: draft.sentinelUsername ?? "",
+    sentinelPassword: draft.sentinelPassword ?? "",
+  };
 }
 
 export function connectionDialog(s: ViewState, draft: EditorDraft, testResult: { kind: "ok" | "err" | "info"; text: string } | null): string {
@@ -176,6 +227,12 @@ export function connectionDialog(s: ViewState, draft: EditorDraft, testResult: {
         <div class="field-grid">
           ${field("username", "ACL 用户名", { placeholder: "留空表示 default 用户" })}
           ${field("password", "密码", { type: "password", placeholder: editing ? "留空表示不修改" : "可选" })}
+          ${
+            draft.mode === "sentinel"
+              ? `${field("sentinelUsername", "Sentinel 用户名", { placeholder: "留空表示无用户名或默认用户" })}
+          ${field("sentinelPassword", "Sentinel 密码", { type: "password", placeholder: editing ? "留空表示不修改" : "可选" })}`
+              : ""
+          }
         </div>
         <div class="form-section">加密与偏好</div>
         <div class="field-grid">

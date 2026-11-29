@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -887,9 +889,10 @@ func TestIPv6NewRedisClientAndSafePerDBClientPool(t *testing.T) {
 
 func TestClusterScanPaginationAndMultiMasterAggregation(t *testing.T) {
 	svc := newTestRedisService(t.TempDir(), newFakeSecretStore())
+	const topology3 = "10.0.0.1:7000,10.0.0.2:7000,10.0.0.3:7000"
 
 	// 3 shards: shard 0 is empty, shard 1 has 2 pages, shard 2 has 1 page.
-	keys, cursor1, done1, err := svc.advanceClusterScan("cluster-1", 3, 0, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
+	keys, cursor1, done1, err := svc.advanceClusterScan("cluster-1", 0, topology3, 3, 0, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
 		switch shardIdx {
 		case 0:
 			return nil, 0, nil
@@ -908,7 +911,35 @@ func TestClusterScanPaginationAndMultiMasterAggregation(t *testing.T) {
 		t.Fatalf("step 1 = (%v, cursor=%d, done=%v, err=%v)", keys, cursor1, done1, err)
 	}
 
-	keys2, cursor2, done2, err := svc.advanceClusterScan("cluster-1", 3, cursor1, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
+	// RM-13: DB mismatch or connection ID mismatch rejects cursor as expired.
+	if _, _, _, err := svc.advanceClusterScan("cluster-1", 1, topology3, 3, cursor1, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run on DB mismatch")
+		return nil, 0, nil
+	}); err == nil || !strings.Contains(err.Error(), "cluster scan cursor expired") {
+		t.Fatalf("expected expired error on DB mismatch, got %v", err)
+	}
+	if _, _, _, err := svc.advanceClusterScan("cluster-2", 0, topology3, 3, cursor1, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run on connID mismatch")
+		return nil, 0, nil
+	}); err == nil || !strings.Contains(err.Error(), "cluster scan cursor expired") {
+		t.Fatalf("expected expired error on connID mismatch, got %v", err)
+	}
+
+	// RM-13: failover (same master count, different addr) or scale-up returns topology-changed error.
+	if _, _, _, err := svc.advanceClusterScan("cluster-1", 0, "10.0.0.1:7000,10.0.0.4:7000,10.0.0.3:7000", 3, cursor1, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run after failover")
+		return nil, 0, nil
+	}); err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error on failover, got %v", err)
+	}
+	if _, _, _, err := svc.advanceClusterScan("cluster-1", 0, "10.0.0.1:7000,10.0.0.2:7000,10.0.0.3:7000,10.0.0.4:7000", 4, cursor1, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run after scale-up")
+		return nil, 0, nil
+	}); err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error on scale-up, got %v", err)
+	}
+
+	keys2, cursor2, done2, err := svc.advanceClusterScan("cluster-1", 0, topology3, 3, cursor1, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
 		if shardIdx != 1 || shardCursor != 77 {
 			t.Fatalf("unexpected shard state in step 2: shard=%d cursor=%d", shardIdx, shardCursor)
 		}
@@ -918,7 +949,27 @@ func TestClusterScanPaginationAndMultiMasterAggregation(t *testing.T) {
 		t.Fatalf("step 2 = (%v, cursor=%d, done=%v, err=%v)", keys2, cursor2, done2, err)
 	}
 
-	keys3, cursor3, done3, err := svc.advanceClusterScan("cluster-1", 3, cursor2, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
+	// RM-13: scale-down where stored shardIdx (2) >= masterCount (2) or masterCount == 0 must NOT silently return done=true.
+	if _, _, done, err := svc.advanceClusterScan("cluster-1", 0, "10.0.0.1:7000,10.0.0.2:7000", 2, cursor2, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run after scale-down")
+		return nil, 0, nil
+	}); done || err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error on scale-down (not silent done=true), got done=%v err=%v", done, err)
+	}
+	if _, _, done, err := svc.advanceClusterScan("cluster-1", 0, topology3, 2, cursor2, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run when shardIdx >= masterCount")
+		return nil, 0, nil
+	}); done || err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error when shardIdx >= masterCount, got done=%v err=%v", done, err)
+	}
+	if _, _, done, err := svc.advanceClusterScan("cluster-1", 0, "", 0, cursor2, func(int, uint64) ([]string, uint64, error) {
+		t.Fatalf("scanShard must not run when masters drop to 0")
+		return nil, 0, nil
+	}); done || err == nil || err.Error() != "cluster topology changed, please rescan" {
+		t.Fatalf("expected topology changed error when masters drop to 0, got done=%v err=%v", done, err)
+	}
+
+	keys3, cursor3, done3, err := svc.advanceClusterScan("cluster-1", 0, topology3, 3, cursor2, func(shardIdx int, shardCursor uint64) ([]string, uint64, error) {
 		if shardIdx != 2 || shardCursor != 0 {
 			t.Fatalf("unexpected shard state in step 3: shard=%d cursor=%d", shardIdx, shardCursor)
 		}
@@ -928,7 +979,7 @@ func TestClusterScanPaginationAndMultiMasterAggregation(t *testing.T) {
 		t.Fatalf("step 3 = (%v, cursor=%d, done=%v, err=%v)", keys3, cursor3, done3, err)
 	}
 
-	if _, _, _, err := svc.advanceClusterScan("cluster-1", 3, 999999, func(int, uint64) ([]string, uint64, error) {
+	if _, _, _, err := svc.advanceClusterScan("cluster-1", 0, topology3, 3, 999999, func(int, uint64) ([]string, uint64, error) {
 		return nil, 0, nil
 	}); err == nil || !strings.Contains(err.Error(), "cluster scan cursor expired") {
 		t.Fatalf("expected expired cursor error, got %v", err)
@@ -1021,5 +1072,671 @@ func TestClusterScanPaginationAndMultiMasterAggregation(t *testing.T) {
 	appInfo := (&AppService{}).GetAppInfo()
 	if expectedDir, err := defaultConfigDir(); err == nil && appInfo.ConfigDir != expectedDir {
 		t.Fatalf("AppInfo.ConfigDir = %q, want %q", appInfo.ConfigDir, expectedDir)
+	}
+}
+
+func TestRM02PoolPollutingAndBlockingCommandsInterceptedInBothModes(t *testing.T) {
+	srv, host, port := startMockRESPServer(t, func(_ *int, _ []string) string {
+		return "+OK\r\n"
+	})
+
+	svc := newTestRedisService(t.TempDir(), newFakeSecretStore())
+	if err := svc.SaveConnection(Connection{
+		ID:       "rw-conn",
+		Name:     "Writable",
+		Host:     host,
+		Port:     port,
+		ReadOnly: false,
+	}, ""); err != nil {
+		t.Fatalf("SaveConnection rw-conn: %v", err)
+	}
+	if err := svc.SaveConnection(Connection{
+		ID:       "ro-conn",
+		Name:     "ReadOnly",
+		Host:     host,
+		Port:     port,
+		ReadOnly: true,
+	}, ""); err != nil {
+		t.Fatalf("SaveConnection ro-conn: %v", err)
+	}
+
+	cases := []struct {
+		line    string
+		wantSub string
+	}{
+		{"SUBSCRIBE news", "SUBSCRIBE"},
+		{"PSUBSCRIBE news.*", "PSUBSCRIBE"},
+		{"SSUBSCRIBE shard:ch", "SSUBSCRIBE"},
+		{"SYNC", "SYNC"},
+		{"PSYNC ? -1", "PSYNC"},
+		{"HELLO 2", "HELLO"},
+		{"QUIT", "QUIT"},
+		{"WAIT 1 100", "WAIT"},
+		{"WAITAOF 1 0 100", "WAITAOF"},
+	}
+
+	for _, tc := range cases {
+		args, err := splitCommand(tc.line)
+		if err != nil {
+			t.Fatalf("splitCommand(%q): %v", tc.line, err)
+		}
+		if !isWriteOrMutatingCommand(args) {
+			t.Errorf("expected isWriteOrMutatingCommand(%q) == true", tc.line)
+		}
+		for _, mode := range []struct {
+			connID   string
+			readOnly bool
+		}{
+			{"rw-conn", false},
+			{"rw-conn", true},
+			{"ro-conn", false},
+			{"ro-conn", true},
+		} {
+			res, err := svc.ExecCLI(mode.connID, 0, tc.line, mode.readOnly)
+			if err != nil {
+				t.Fatalf("ExecCLI(%s, readOnly=%v, %q) unexpected Go error: %v", mode.connID, mode.readOnly, tc.line, err)
+			}
+			if len(res.Lines) != 1 || res.Lines[0].Kind != "error" || !strings.Contains(res.Lines[0].Text, tc.wantSub) {
+				t.Fatalf("ExecCLI(%s, readOnly=%v, %q) = %+v, want error containing %q", mode.connID, mode.readOnly, tc.line, res, tc.wantSub)
+			}
+		}
+	}
+
+	if got := srv.recordedCommands(); len(got) != 0 {
+		t.Fatalf("expected 0 Redis commands sent for intercepted RM-02 commands, got %v", got)
+	}
+}
+
+func TestRM07RM08RM16ClusterOverviewHygieneCountersMaxMemoryAndParsers(t *testing.T) {
+	if v, ok := parseIntOK(" 42 "); !ok || v != 42 {
+		t.Fatalf("parseIntOK(\" 42 \") = (%d, %v), want (42, true)", v, ok)
+	}
+	if _, ok := parseIntOK("abc"); ok {
+		t.Fatalf("parseIntOK(\"abc\") should be false")
+	}
+	if v, ok := parseInt64OK(" 4194304 "); !ok || v != 4194304 {
+		t.Fatalf("parseInt64OK(\" 4194304 \") = (%d, %v), want (4194304, true)", v, ok)
+	}
+	if _, ok := parseInt64OK(""); ok {
+		t.Fatalf("parseInt64OK(\"\") should be false")
+	}
+	if _, ok := parseInt64OK("100mb"); ok {
+		t.Fatalf("parseInt64OK(\"100mb\") should be false")
+	}
+	if v, ok := parseFloatOK(" 3.25 "); !ok || v != 3.25 {
+		t.Fatalf("parseFloatOK(\" 3.25 \") = (%v, %v), want (3.25, true)", v, ok)
+	}
+	if _, ok := parseFloatOK("NaN"); ok {
+		t.Fatalf("parseFloatOK(\"NaN\") should be false")
+	}
+	if _, ok := parseFloatOK("Inf"); ok {
+		t.Fatalf("parseFloatOK(\"Inf\") should be false")
+	}
+
+	makeSample := func(addr string, maxMem string, totalCmds string, db0 string, slaveIP string) masterMonitorSample {
+		fields := map[string]string{
+			"redis_version":              "7.2.4",
+			"redis_mode":                 "cluster",
+			"role":                       "master",
+			"run_id":                     "run-" + addr,
+			"uptime_in_seconds":          "86400",
+			"uptime_in_days":             "1",
+			"instantaneous_ops_per_sec":  "500",
+			"connected_clients":          "10",
+			"blocked_clients":            "1",
+			"used_memory":                "1048576",
+			"used_memory_human":          "1.00M",
+			"used_memory_rss":            "2097152",
+			"used_memory_rss_human":      "2.00M",
+			"used_memory_peak":           "3145728",
+			"used_memory_peak_human":     "3.00M",
+			"used_memory_lua":            "32768",
+			"used_memory_lua_human":      "32.00K",
+			"mem_fragmentation_ratio":    "2.00",
+			"total_commands_processed":   totalCmds,
+			"total_connections_received": "100",
+			"rejected_connections":       "0",
+			"keyspace_hits":              "500",
+			"keyspace_misses":            "50",
+			"evicted_keys":               "1",
+			"expired_keys":               "5",
+			"total_net_input_bytes":      "1000",
+			"total_net_output_bytes":     "2000",
+			"db0":                        db0,
+			"connected_slaves":           "2",
+			"slave0":                     "ip=" + slaveIP + ",port=7000,state=online,lag=0,sync_in_progress=0",
+			"slave1":                     "ip=" + slaveIP + ",port=7001,state=online,lag=1,sync_in_progress=0",
+		}
+		if maxMem != "<missing>" {
+			fields["maxmemory"] = maxMem
+		}
+		return masterMonitorSample{
+			info: masterInfoSample{
+				addr:      addr,
+				latencyMS: 2.0,
+				fields:    fields,
+			},
+		}
+	}
+
+	samples := []masterMonitorSample{
+		makeSample("10.0.0.1:7000", "4194304", "12000", "keys=100,expires=20,avg_ttl=10000", "10.0.1.1"),
+		makeSample("10.0.0.2:7000", "8388608", "18500", "keys=250,expires=30,avg_ttl=20000", "10.0.1.2"),
+	}
+
+	mon := aggregateClusterMonitor(samples, 1700000000000)
+	ov := mon.Overview
+
+	// RM-08: total_commands_processed is summed across masters.
+	if ov.Info["total_commands_processed"] != "30500" {
+		t.Fatalf("merged total_commands_processed = %q, want \"30500\"", ov.Info["total_commands_processed"])
+	}
+
+	// Exact weighted AvgTTLMS: (20*10000 + 30*20000) / 50 = 16000.
+	if len(ov.Keyspaces) != 1 || ov.Keyspaces[0].AvgTTLMS != 16000 {
+		t.Fatalf("weighted AvgTTLMS = %+v, want 16000", ov.Keyspaces)
+	}
+	if ov.Info["db0"] != "keys=350,expires=50,avg_ttl=16000" {
+		t.Fatalf("merged db0 = %q, want keys=350,expires=50,avg_ttl=16000", ov.Info["db0"])
+	}
+
+	// RM-07: single-node fields and slave<N> entries are stripped from mergedInfo.
+	omittedKeys := []string{
+		"run_id",
+		"uptime_in_seconds",
+		"uptime_in_days",
+		"used_memory_human",
+		"used_memory_rss",
+		"used_memory_rss_human",
+		"used_memory_peak",
+		"used_memory_peak_human",
+		"used_memory_lua",
+		"used_memory_lua_human",
+		"mem_fragmentation_ratio",
+		"connected_slaves",
+		"slave0",
+		"slave1",
+	}
+	for _, key := range omittedKeys {
+		if val, exists := ov.Info[key]; exists {
+			t.Errorf("expected single-node key %q to be stripped from mergedInfo, got %q", key, val)
+		}
+	}
+
+	// Monitor replication remains intact with role and merged replicas from all masters.
+	if mon.Replication.Role != "master" {
+		t.Fatalf("mon.Replication.Role = %q, want \"master\"", mon.Replication.Role)
+	}
+	if len(mon.Replication.Replicas) != 4 {
+		t.Fatalf("len(mon.Replication.Replicas) = %d, want 4", len(mon.Replication.Replicas))
+	}
+
+	// RM-16 / maxmemory semantics: zero, missing, or malformed on any master => cluster MaxMemoryBytes = 0.
+	for _, badMaxMem := range []string{"0", "<missing>", "not-a-number", "-5"} {
+		badSamples := []masterInfoSample{
+			makeSample("10.0.0.1:7000", "4194304", "100", "keys=1,expires=0,avg_ttl=0", "10.0.1.1").info,
+			makeSample("10.0.0.2:7000", badMaxMem, "200", "keys=1,expires=0,avg_ttl=0", "10.0.1.2").info,
+		}
+		badOv := aggregateClusterOverview(badSamples, 1700000000000)
+		if badOv.MaxMemoryBytes != 0 || badOv.Info["maxmemory"] != "0" {
+			t.Fatalf("maxmemory=%q on one master: got MaxMemoryBytes=%d Info[maxmemory]=%q, want 0", badMaxMem, badOv.MaxMemoryBytes, badOv.Info["maxmemory"])
+		}
+	}
+}
+
+func TestRM09GetValueCollectionByteBudgetProtection(t *testing.T) {
+	val1MiB := strings.Repeat("a", 1024*1024)
+	val5MiB := strings.Repeat("b", 5*1024*1024)
+	val20KiB := strings.Repeat("c", 20*1024)
+	val36KiB := strings.Repeat("d", 36*1024)
+
+	const listTotal = 300
+	const zsetTotal = 300
+	const streamTotal = 150
+
+	srv, host, port := startMockRESPServer(t, func(_ *int, args []string) string {
+		upper := strings.ToUpper(args[0])
+		key := ""
+		if len(args) > 1 {
+			key = args[1]
+		}
+		switch upper {
+		case "TYPE":
+			switch key {
+			case "hash:large-size", "hash:hgetall-budget", "hash:single-huge":
+				return "+hash\r\n"
+			case "set:large-size", "set:smembers-budget":
+				return "+set\r\n"
+			case "list:chunked":
+				return "+list\r\n"
+			case "zset:chunked":
+				return "+zset\r\n"
+			case "stream:chunked":
+				return "+stream\r\n"
+			}
+		case "PTTL":
+			return respInt(-1)
+		case "OBJECT":
+			return respBulk("hashtable")
+		case "MEMORY":
+			switch key {
+			case "hash:large-size", "set:large-size", "hash:single-huge":
+				return respInt(6 * 1024 * 1024)
+			case "hash:hgetall-budget", "set:smembers-budget":
+				return "-ERR unknown command 'MEMORY'\r\n"
+			default:
+				return respInt(6 * 1024 * 1024)
+			}
+		case "HLEN":
+			if key == "hash:single-huge" {
+				return respInt(2)
+			}
+			return respInt(10)
+		case "HGETALL":
+			pairs := make([]string, 0, 20)
+			for i := 0; i < 10; i++ {
+				pairs = append(pairs, fmt.Sprintf("f-%02d", i), val1MiB)
+			}
+			return respBulkArray(pairs)
+		case "HSCAN":
+			if key == "hash:single-huge" {
+				return respArray(respBulk("0"), respBulkArray([]string{"huge", val5MiB, "small", "tiny"}))
+			}
+			cursor, _ := strconv.Atoi(args[2])
+			pairs := make([]string, 0, 10)
+			for i := 0; i < 5; i++ {
+				idx := cursor*5 + i
+				pairs = append(pairs, fmt.Sprintf("f-%02d", idx), val1MiB)
+			}
+			next := "1"
+			if cursor > 0 {
+				next = "0"
+			}
+			return respArray(respBulk(next), respBulkArray(pairs))
+		case "SCARD":
+			return respInt(10)
+		case "SMEMBERS":
+			members := make([]string, 0, 10)
+			for i := 0; i < 10; i++ {
+				members = append(members, fmt.Sprintf("m-%02d-%s", i, val1MiB))
+			}
+			return respBulkArray(members)
+		case "SSCAN":
+			cursor, _ := strconv.Atoi(args[2])
+			members := make([]string, 0, 5)
+			for i := 0; i < 5; i++ {
+				idx := cursor*5 + i
+				members = append(members, fmt.Sprintf("m-%02d-%s", idx, val1MiB))
+			}
+			next := "1"
+			if cursor > 0 {
+				next = "0"
+			}
+			return respArray(respBulk(next), respBulkArray(members))
+		case "LLEN":
+			return respInt(listTotal)
+		case "LRANGE":
+			start, _ := strconv.Atoi(args[2])
+			stop, _ := strconv.Atoi(args[3])
+			if start >= listTotal {
+				return respBulkArray(nil)
+			}
+			if stop >= listTotal {
+				stop = listTotal - 1
+			}
+			items := make([]string, 0, stop-start+1)
+			for i := start; i <= stop; i++ {
+				items = append(items, fmt.Sprintf("%03d:%s", i, val20KiB))
+			}
+			return respBulkArray(items)
+		case "ZCARD":
+			return respInt(zsetTotal)
+		case "ZRANGE":
+			start, _ := strconv.Atoi(args[2])
+			stop, _ := strconv.Atoi(args[3])
+			if start >= zsetTotal {
+				return respBulkArray(nil)
+			}
+			if stop >= zsetTotal {
+				stop = zsetTotal - 1
+			}
+			flat := make([]string, 0, (stop-start+1)*2)
+			for i := start; i <= stop; i++ {
+				flat = append(flat, fmt.Sprintf("%03d:%s", i, val20KiB), strconv.Itoa(i))
+			}
+			return respBulkArray(flat)
+		case "XLEN":
+			return respInt(streamTotal)
+		case "XRANGE":
+			startArg := args[2]
+			count := streamTotal
+			for i := 4; i+1 < len(args); i++ {
+				if strings.EqualFold(args[i], "COUNT") {
+					count, _ = strconv.Atoi(args[i+1])
+				}
+			}
+			startIdx := 0
+			if strings.HasPrefix(startArg, "(1700000000000-") {
+				prev, _ := strconv.Atoi(strings.TrimPrefix(startArg, "(1700000000000-"))
+				startIdx = prev + 1
+			}
+			endIdx := startIdx + count
+			if endIdx > streamTotal {
+				endIdx = streamTotal
+			}
+			entries := make([]string, 0, max(0, endIdx-startIdx))
+			for i := startIdx; i < endIdx; i++ {
+				id := fmt.Sprintf("1700000000000-%d", i)
+				entries = append(entries, respArray(respBulk(id), respBulkArray([]string{"payload", val36KiB})))
+			}
+			return respArray(entries...)
+		}
+		return "+OK\r\n"
+	})
+
+	svc := newTestRedisService(t.TempDir(), newFakeSecretStore())
+	if err := svc.SaveConnection(Connection{ID: "budget", Name: "BudgetTest", Host: host, Port: port}, ""); err != nil {
+		t.Fatalf("SaveConnection: %v", err)
+	}
+
+	// 1. Hash with hlen<=2000 but SizeBytes>4MiB must use HSCAN (not HGETALL) and respect byte budget.
+	hLarge, err := svc.GetValue("budget", 0, "hash:large-size")
+	if err != nil {
+		t.Fatalf("GetValue(hash:large-size): %v", err)
+	}
+	var hLargeBytes int64
+	for k, v := range hLarge.Hash {
+		hLargeBytes += int64(len(k) + len(v))
+	}
+	if !hLarge.Truncated || hLarge.TotalCount != 10 || len(hLarge.Hash) == 0 || len(hLarge.Hash) >= 10 || hLargeBytes > maxCollectionLoadBytes {
+		t.Fatalf("unexpected hash:large-size result: truncated=%v total=%d len=%d bytes=%d", hLarge.Truncated, hLarge.TotalCount, len(hLarge.Hash), hLargeBytes)
+	}
+	for _, cmd := range srv.recordedCommands() {
+		if len(cmd) >= 2 && strings.EqualFold(cmd[0], "HGETALL") && cmd[1] == "hash:large-size" {
+			t.Fatalf("expected HSCAN instead of HGETALL when hash SizeBytes > maxCollectionLoadBytes")
+		}
+	}
+
+	// 2. Hash with SizeBytes==0 (MEMORY USAGE unsupported) uses HGETALL and still enforces byte budget.
+	hAll, err := svc.GetValue("budget", 0, "hash:hgetall-budget")
+	if err != nil {
+		t.Fatalf("GetValue(hash:hgetall-budget): %v", err)
+	}
+	var hAllBytes int64
+	for k, v := range hAll.Hash {
+		hAllBytes += int64(len(k) + len(v))
+	}
+	if !hAll.Truncated || hAll.TotalCount != 10 || len(hAll.Hash) == 0 || len(hAll.Hash) >= 10 || hAllBytes > maxCollectionLoadBytes {
+		t.Fatalf("unexpected hash:hgetall-budget result: truncated=%v total=%d len=%d bytes=%d", hAll.Truncated, hAll.TotalCount, len(hAll.Hash), hAllBytes)
+	}
+
+	// 3. Single oversized (>4MiB) first item is kept rather than returning empty {}, while subsequent item truncates.
+	hHuge, err := svc.GetValue("budget", 0, "hash:single-huge")
+	if err != nil {
+		t.Fatalf("GetValue(hash:single-huge): %v", err)
+	}
+	if !hHuge.Truncated || len(hHuge.Hash) != 1 || hHuge.Hash["huge"] != val5MiB {
+		t.Fatalf("unexpected hash:single-huge result: truncated=%v len=%d", hHuge.Truncated, len(hHuge.Hash))
+	}
+
+	// 4. Set with scard<=2000 but SizeBytes>4MiB uses SSCAN (not SMEMBERS) and enforces byte budget.
+	sLarge, err := svc.GetValue("budget", 0, "set:large-size")
+	if err != nil {
+		t.Fatalf("GetValue(set:large-size): %v", err)
+	}
+	var sLargeBytes int64
+	for _, m := range sLarge.Set {
+		sLargeBytes += int64(len(m))
+	}
+	if !sLarge.Truncated || sLarge.TotalCount != 10 || len(sLarge.Set) == 0 || len(sLarge.Set) >= 10 || sLargeBytes > maxCollectionLoadBytes {
+		t.Fatalf("unexpected set:large-size result: truncated=%v total=%d len=%d bytes=%d", sLarge.Truncated, sLarge.TotalCount, len(sLarge.Set), sLargeBytes)
+	}
+	for _, cmd := range srv.recordedCommands() {
+		if len(cmd) >= 2 && strings.EqualFold(cmd[0], "SMEMBERS") && cmd[1] == "set:large-size" {
+			t.Fatalf("expected SSCAN instead of SMEMBERS when set SizeBytes > maxCollectionLoadBytes")
+		}
+	}
+
+	// 5. Set with SizeBytes==0 uses SMEMBERS and still enforces byte budget.
+	sAll, err := svc.GetValue("budget", 0, "set:smembers-budget")
+	if err != nil {
+		t.Fatalf("GetValue(set:smembers-budget): %v", err)
+	}
+	var sAllBytes int64
+	for _, m := range sAll.Set {
+		sAllBytes += int64(len(m))
+	}
+	if !sAll.Truncated || sAll.TotalCount != 10 || len(sAll.Set) == 0 || len(sAll.Set) >= 10 || sAllBytes > maxCollectionLoadBytes {
+		t.Fatalf("unexpected set:smembers-budget result: truncated=%v total=%d len=%d bytes=%d", sAll.Truncated, sAll.TotalCount, len(sAll.Set), sAllBytes)
+	}
+
+	// 6. List chunked LRange stops early at byte budget.
+	lVal, err := svc.GetValue("budget", 0, "list:chunked")
+	if err != nil {
+		t.Fatalf("GetValue(list:chunked): %v", err)
+	}
+	var lBytes int64
+	for _, item := range lVal.List {
+		lBytes += int64(len(item))
+	}
+	if !lVal.Truncated || lVal.TotalCount != listTotal || len(lVal.List) <= collectionChunkSize || len(lVal.List) >= listTotal || lBytes > maxCollectionLoadBytes {
+		t.Fatalf("unexpected list:chunked result: truncated=%v total=%d len=%d bytes=%d", lVal.Truncated, lVal.TotalCount, len(lVal.List), lBytes)
+	}
+
+	// 7. ZSet chunked ZRangeWithScores stops early at byte budget.
+	zVal, err := svc.GetValue("budget", 0, "zset:chunked")
+	if err != nil {
+		t.Fatalf("GetValue(zset:chunked): %v", err)
+	}
+	var zBytes int64
+	for _, entry := range zVal.ZSet {
+		zBytes += int64(len(entry.Member)) + 16
+	}
+	if !zVal.Truncated || zVal.TotalCount != zsetTotal || len(zVal.ZSet) <= collectionChunkSize || len(zVal.ZSet) >= zsetTotal || zBytes > maxCollectionLoadBytes {
+		t.Fatalf("unexpected zset:chunked result: truncated=%v total=%d len=%d bytes=%d", zVal.Truncated, zVal.TotalCount, len(zVal.ZSet), zBytes)
+	}
+
+	// 8. Stream chunked XRangeN advances exclusive start ID "(" + lastID and stops early at byte budget.
+	xVal, err := svc.GetValue("budget", 0, "stream:chunked")
+	if err != nil {
+		t.Fatalf("GetValue(stream:chunked): %v", err)
+	}
+	var xBytes int64
+	for _, entry := range xVal.Stream {
+		xBytes += int64(len(entry.ID))
+		for k, v := range entry.Values {
+			xBytes += int64(len(k) + len(v))
+		}
+	}
+	if !xVal.Truncated || xVal.TotalCount != streamTotal || len(xVal.Stream) <= streamChunkSize || len(xVal.Stream) >= streamTotal || xBytes > maxCollectionLoadBytes {
+		t.Fatalf("unexpected stream:chunked result: truncated=%v total=%d len=%d bytes=%d", xVal.Truncated, xVal.TotalCount, len(xVal.Stream), xBytes)
+	}
+	sawExclusiveContinuation := false
+	for _, cmd := range srv.recordedCommands() {
+		if len(cmd) >= 3 && strings.EqualFold(cmd[0], "XRANGE") && cmd[1] == "stream:chunked" && cmd[2] == "(1700000000000-99" {
+			sawExclusiveContinuation = true
+			break
+		}
+	}
+	if !sawExclusiveContinuation {
+		t.Fatalf("expected second XRANGE chunk to use exclusive start ID \"(1700000000000-99\"")
+	}
+}
+
+func TestRM14ScanKeysAndMetadataPipelineErrorPropagation(t *testing.T) {
+	var mu sync.Mutex
+	failMemory := false
+	failType := false
+
+	_, host, port := startMockRESPServer(t, func(_ *int, args []string) string {
+		upper := strings.ToUpper(args[0])
+		key := ""
+		if len(args) > 1 {
+			key = args[1]
+		}
+		mu.Lock()
+		memErr := failMemory
+		typeErr := failType
+		mu.Unlock()
+
+		switch upper {
+		case "SCAN":
+			return respArray(respBulk("42"), respBulkArray([]string{"user:1", "session:2"}))
+		case "TYPE":
+			if typeErr {
+				return "-NOPERM this user has no permissions to run the 'type' command\r\n"
+			}
+			if key == "user:1" {
+				return "+hash\r\n"
+			}
+			return "+string\r\n"
+		case "PTTL":
+			if key == "session:2" {
+				return respInt(60000)
+			}
+			return respInt(-1)
+		case "MEMORY":
+			if memErr {
+				return "-ERR unknown command 'MEMORY'\r\n"
+			}
+			return respInt(256)
+		case "OBJECT":
+			if memErr {
+				return "-NOPERM no permission for OBJECT\r\n"
+			}
+			return respBulk("listpack")
+		}
+		return "+OK\r\n"
+	})
+
+	svc := newTestRedisService(t.TempDir(), newFakeSecretStore())
+	if err := svc.SaveConnection(Connection{ID: "scan", Name: "ScanTest", Host: host, Port: port}, ""); err != nil {
+		t.Fatalf("SaveConnection: %v", err)
+	}
+
+	// 1. Happy path standalone ScanKeys.
+	page, err := svc.ScanKeys("scan", 0, "user:*", 0, 50)
+	if err != nil {
+		t.Fatalf("ScanKeys happy path error: %v", err)
+	}
+	if page.Cursor != 42 || page.Done || len(page.Keys) != 2 {
+		t.Fatalf("unexpected ScanKeys page: %+v", page)
+	}
+	if page.Keys[0].Key != "user:1" || page.Keys[0].Type != "hash" || page.Keys[0].SizeBytes != 256 || page.Keys[0].Encoding != "listpack" {
+		t.Fatalf("unexpected key[0] metadata: %+v", page.Keys[0])
+	}
+	if page.Keys[1].Key != "session:2" || page.Keys[1].Type != "string" || page.Keys[1].TTLMS != 60000 {
+		t.Fatalf("unexpected key[1] metadata: %+v", page.Keys[1])
+	}
+
+	// 2. Non-fatal optional metadata errors (MEMORY USAGE / OBJECT ENCODING) do not fail ScanKeys.
+	mu.Lock()
+	failMemory = true
+	mu.Unlock()
+	page, err = svc.ScanKeys("scan", 0, "*", 0, 50)
+	if err != nil {
+		t.Fatalf("ScanKeys should tolerate optional MEMORY/OBJECT errors, got: %v", err)
+	}
+	if len(page.Keys) != 2 || page.Keys[0].Type != "hash" || page.Keys[0].SizeBytes != 0 || page.Keys[0].Encoding != "" {
+		t.Fatalf("unexpected ScanKeys fallback metadata: %+v", page.Keys)
+	}
+
+	// 3. All TYPE commands failing in a non-empty batch must propagate the error.
+	mu.Lock()
+	failType = true
+	mu.Unlock()
+	if _, err := svc.ScanKeys("scan", 0, "*", 0, 50); err == nil || !strings.Contains(err.Error(), "NOPERM") {
+		t.Fatalf("expected NOPERM error when all TYPE commands fail, got: %v", err)
+	}
+
+	// 4. Context cancellation in enrichKeyMetadata propagates immediately.
+	client, err := svc.clientFor("scan", 0)
+	if err != nil {
+		t.Fatalf("clientFor: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := enrichKeyMetadata(canceledCtx, client, []string{"user:1"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from enrichKeyMetadata, got: %v", err)
+	}
+
+	// 5. Connection drop (EOF) during metadata pipeline propagates error from ScanKeys.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen drop server: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					args, rErr := readRESPCommand(r)
+					if rErr != nil || len(args) == 0 {
+						return
+					}
+					switch strings.ToUpper(args[0]) {
+					case "HELLO":
+						_, _ = io.WriteString(c, "-ERR unknown command 'HELLO'\r\n")
+					case "CLIENT":
+						_, _ = io.WriteString(c, "+OK\r\n")
+					case "SCAN":
+						_, _ = io.WriteString(c, respArray(respBulk("0"), respBulkArray([]string{"k1", "k2"})))
+					case "TYPE":
+						// Abruptly close connection mid-pipeline to simulate EOF / network failure.
+						return
+					default:
+						_, _ = io.WriteString(c, "+OK\r\n")
+					}
+				}
+			}(conn)
+		}
+	}()
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+	if err := svc.SaveConnection(Connection{ID: "drop", Name: "DropTest", Host: tcpAddr.IP.String(), Port: tcpAddr.Port}, ""); err != nil {
+		t.Fatalf("SaveConnection drop: %v", err)
+	}
+	if _, err := svc.ScanKeys("drop", 0, "*", 0, 50); err == nil {
+		t.Fatalf("expected error when connection drops during metadata pipeline")
+	}
+}
+
+func TestRM24MutatorValidationErrors(t *testing.T) {
+	srv, host, port := startMockRESPServer(t, func(_ *int, _ []string) string {
+		return "+OK\r\n"
+	})
+	svc := newTestRedisService(t.TempDir(), newFakeSecretStore())
+	if err := svc.SaveConnection(Connection{ID: "rw", Name: "Writable", Host: host, Port: port}, ""); err != nil {
+		t.Fatalf("SaveConnection: %v", err)
+	}
+
+	if err := svc.DeleteKey("rw", 0, ""); err == nil || err.Error() != "key is required" {
+		t.Fatalf("DeleteKey empty key = %v, want \"key is required\"", err)
+	}
+	if err := svc.SetTTL("rw", 0, "", 60); err == nil || err.Error() != "key is required" {
+		t.Fatalf("SetTTL empty key = %v, want \"key is required\"", err)
+	}
+	if err := svc.SetString("rw", 0, "", "v"); err == nil || err.Error() != "key is required" {
+		t.Fatalf("SetString empty key = %v, want \"key is required\"", err)
+	}
+	if err := svc.HashSet("rw", 0, "", "f", "v"); err == nil || err.Error() != "key is required" {
+		t.Fatalf("HashSet empty key = %v, want \"key is required\"", err)
+	}
+	if err := svc.HashSet("rw", 0, "k", "", "v"); err == nil || err.Error() != "hash field is required" {
+		t.Fatalf("HashSet empty field = %v, want \"hash field is required\"", err)
+	}
+	if err := svc.HashDelete("rw", 0, "", "f"); err == nil || err.Error() != "key is required" {
+		t.Fatalf("HashDelete empty key = %v, want \"key is required\"", err)
+	}
+	if err := svc.HashDelete("rw", 0, "k", ""); err == nil || err.Error() != "hash field is required" {
+		t.Fatalf("HashDelete empty field = %v, want \"hash field is required\"", err)
+	}
+	if got := srv.recordedCommands(); len(got) != 0 {
+		t.Fatalf("expected 0 Redis commands for validation failures, got %v", got)
 	}
 }

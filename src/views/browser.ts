@@ -366,7 +366,7 @@ function stringBody(v: RedisValue, maxBytes: number, viewMode: ValueViewMode, ed
 
   const totalSize = v.totalCount || v.sizeBytes;
   const notice = shown.truncated
-    ? `<div class="pad-inline pad-bottom"><div class="notice warn">${icon("alert", 13)}<div class="notice-body"><b>只渲染了前 ${bytes(shown.text.length)}</b><span>该值共 ${bytes(totalSize)}${v.truncated ? "（已触发服务端 4 MiB 大键读取保护）" : "，可在设置中调整单次载入上限"}。</span></div></div></div>`
+    ? `<div class="pad-inline pad-bottom"><div class="notice warn">${icon("alert", 13)}<div class="notice-body"><b>只渲染了前 ${bytes(shown.text.length)}</b><span>该值共 ${bytes(totalSize)}${v.truncated ? "（已触发服务端 4 MiB 大键读取保护）" : "，可在设置中调整单次渲染值上限"}。</span></div></div></div>`
     : v.truncated
       ? `<div class="pad-inline pad-bottom"><div class="notice warn">${icon("alert", 13)}<div class="notice-body"><b>服务端大键保护已截断读取</b><span>已读取前 ${bytes(raw.length)}（总大小 ${bytes(totalSize)}），为避免截断数据覆盖原值已禁用在线编辑。</span></div></div></div>`
       : "";

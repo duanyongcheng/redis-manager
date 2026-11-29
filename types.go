@@ -22,30 +22,39 @@ const (
 	readOnlyConnectionErrText = "当前连接为只读模式，不允许修改或删除数据"
 )
 
-// Connection is the public connection definition. Passwords are kept in the
-// local record and are never returned to the frontend.
+// Connection is the public connection definition. Primary and Sentinel
+// passwords are stored separately and are never returned to the frontend.
 type Connection struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	Group          string `json:"group"`
-	Host           string `json:"host"`
-	Port           int    `json:"port"`
-	DB             int    `json:"db"`
-	Mode           string `json:"mode"`
-	Username       string `json:"username,omitempty"`
-	TLS            bool   `json:"tls"`
-	TLSSkipVerify  bool   `json:"tlsSkipVerify,omitempty"`
-	ReadOnly       bool   `json:"readOnly"`
-	Color          string `json:"color,omitempty"`
-	SeedNodes      string `json:"seedNodes,omitempty"`
-	SentinelMaster string `json:"sentinelMaster,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Group            string `json:"group"`
+	Host             string `json:"host"`
+	Port             int    `json:"port"`
+	DB               int    `json:"db"`
+	Mode             string `json:"mode"`
+	Username         string `json:"username,omitempty"`
+	TLS              bool   `json:"tls"`
+	TLSSkipVerify    bool   `json:"tlsSkipVerify,omitempty"`
+	ReadOnly         bool   `json:"readOnly"`
+	Color            string `json:"color,omitempty"`
+	SeedNodes        string `json:"seedNodes,omitempty"`
+	SentinelMaster   string `json:"sentinelMaster,omitempty"`
+	SentinelUsername string `json:"sentinelUsername,omitempty"`
+	// SentinelPassword is a write-only input field accepted by SaveConnection
+	// and TestConnection. It is stripped before persistence and never returned
+	// by ListConnections.
+	SentinelPassword string `json:"sentinelPassword,omitempty"`
+	// CredentialStore is read-only metadata indicating where the primary
+	// password is stored ("none", "local", or "keychain").
+	CredentialStore string `json:"credentialStore,omitempty"`
 }
 
 type connectionRecord struct {
 	Connection
-	Password          string `json:"password,omitempty"`
-	EncryptedPassword string `json:"encryptedPassword,omitempty"`
-	CredentialStore   string `json:"credentialStore,omitempty"`
+	Password                  string `json:"password,omitempty"`
+	EncryptedPassword         string `json:"encryptedPassword,omitempty"`
+	EncryptedSentinelPassword string `json:"encryptedSentinelPassword,omitempty"`
+	SentinelCredentialStore   string `json:"sentinelCredentialStore,omitempty"`
 }
 
 type clientKey struct {
@@ -55,6 +64,8 @@ type clientKey struct {
 
 type clusterScanCursor struct {
 	connID      string
+	db          int
+	topology    string
 	shardIdx    int
 	shardCursor uint64
 }

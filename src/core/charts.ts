@@ -14,9 +14,6 @@ export interface Series {
   axis?: "left" | "right";
 }
 
-let uid = 0;
-const nextId = () => `g${(uid += 1)}`;
-
 function extent(values: number[]): [number, number] {
   let min = Infinity;
   let max = -Infinity;
@@ -28,68 +25,6 @@ function extent(values: number[]): [number, number] {
   if (!Number.isFinite(min)) return [0, 1];
   if (min === max) return [Math.max(0, min - 1), max + 1];
   return [min, max];
-}
-
-function linePath(values: number[], w: number, h: number, min: number, max: number, padX = 0, padY = 2): string {
-  const n = values.length;
-  if (n === 0) return "";
-  const step = n > 1 ? (w - padX * 2) / (n - 1) : 0;
-  const span = max - min || 1;
-  let d = "";
-  values.forEach((v, i) => {
-    const x = padX + i * step;
-    const y = h - padY - ((v - min) / span) * (h - padY * 2);
-    d += `${i === 0 ? "M" : "L"}${x.toFixed(2)} ${y.toFixed(2)}`;
-  });
-  return d;
-}
-
-function areaPath(values: number[], w: number, h: number, min: number, max: number, padX = 0, padY = 2): string {
-  const line = linePath(values, w, h, min, max, padX, padY);
-  if (!line) return "";
-  return `${line}L${w - padX} ${h}L${padX} ${h}Z`;
-}
-
-export interface SparkOptions {
-  w?: number;
-  h?: number;
-  color?: string;
-  cls?: string;
-  area?: boolean;
-  guide?: number | null;
-  width?: number;
-}
-
-/** Compact trend line used inside KPI cells. */
-export function sparkline(values: number[], options: SparkOptions = {}): string {
-  const w = options.w ?? 140;
-  const h = options.h ?? 36;
-  const n = values.length;
-  if (n < 2) {
-    return `<svg class="spark is-empty ${options.cls ?? ""}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><path class="spark-baseline" d="M0 ${h - 1}H${w}"/></svg>`;
-  }
-  const [min, max] = extent(values);
-  const id = nextId();
-  const stroke = options.color ? `stroke="${options.color}"` : "";
-  const fill = options.color ?? "currentColor";
-  const line = linePath(values, w, h, min, max, 1, 2);
-  let out = `<svg class="spark ${options.cls ?? ""}" style="${options.width ? `width:${options.width}px` : ""}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">`;
-  if (options.area !== false) {
-    out += `<defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${fill}" stop-opacity=".32"/><stop offset="100%" stop-color="${fill}" stop-opacity="0"/></linearGradient></defs>`;
-    out += `<path class="spark-area" d="${areaPath(values, w, h, min, max, 1, 2)}" fill="url(#${id})"/>`;
-  }
-  if (options.guide != null) {
-    const y = (h - 2 - ((options.guide - min) / (max - min || 1)) * (h - 4)).toFixed(1);
-    out += `<line class="spark-guide" x1="0" x2="${w}" y1="${y}" y2="${y}"/>`;
-  }
-  out += `<path class="spark-line" d="${line}" ${stroke}/>`;
-  const last = line.split(/[ML]/).filter(Boolean).pop();
-  if (last) {
-    const [x, y] = last.trim().split(" ");
-    out += `<circle class="spark-dot" cx="${Number(x) - 1.2}" cy="${y}" r="2.2" ${options.color ? `fill="${options.color}"` : ""}/>`;
-  }
-  out += "</svg>";
-  return out;
 }
 
 export interface LineChartOptions {

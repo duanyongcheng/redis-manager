@@ -46,13 +46,13 @@ export function settingsView(s: ViewState): string {
           <div class="setting-row"><div><b>SCAN 批量</b><span class="hint">每次 SCAN 的 COUNT，越大单次越快但越占带宽</span></div>
             <select class="select" data-setting="scanCount" aria-label="SCAN 批量">${[50, 100, 200, 500, 1000].map((n) => `<option value="${n}" ${current.scanCount === n ? "selected" : ""}>${n}</option>`).join("")}</select>
           </div>
-          <div class="setting-row"><div><b>单次载入值上限</b><span class="hint">超过所选上限的值将截断渲染，避免大键阻塞界面</span></div>
-            <select class="select" data-setting="maxValueBytes" aria-label="单次载入值上限">${[
+          <div class="setting-row"><div><b>单次渲染值上限</b><span class="hint">超过所选上限的值将截断渲染（服务端单次最多读取 4 MB）</span></div>
+            <select class="select" data-setting="maxValueBytes" aria-label="单次渲染值上限">${[
               [256 * 1024, "256 KB"],
+              [512 * 1024, "512 KB"],
               [1024 * 1024, "1 MB"],
               [2 * 1024 * 1024, "2 MB"],
-              [8 * 1024 * 1024, "8 MB"],
-              [32 * 1024 * 1024, "32 MB"],
+              [4 * 1024 * 1024, "4 MB"],
             ]
               .map(([v, label]) => `<option value="${v}" ${current.maxValueBytes === v ? "selected" : ""}>${label}</option>`)
               .join("")}</select>
@@ -104,7 +104,7 @@ export function settingsView(s: ViewState): string {
               { k: "版本", v: info?.version || (info?.isDev ? "开发版" : "—"), version: true },
               { k: "运行时", v: "Go + MyGo 0.7.4 · WebView" },
               { k: "Redis 客户端", v: "go-redis v9" },
-              { k: "单次载入上限", v: bytes(current.maxValueBytes) },
+              { k: "单次渲染上限", v: bytes(current.maxValueBytes) },
             ])}
           </div>
           <div class="setting-row" style="margin-top:6px"><div><b>软件更新</b><span class="hint" data-update-status>${esc(updateStatus)}</span></div>

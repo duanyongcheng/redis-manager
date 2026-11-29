@@ -54,19 +54,6 @@ export function bar(percent: number, tone: "" | "ok" | "warn" | "err" = ""): str
   return `<div class="bar ${tone}" role="progressbar" aria-valuenow="${p.toFixed(0)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>`;
 }
 
-export function barList(rows: { name: string; value: number; display: string; color?: string }[], accentName = false): string {
-  const max = Math.max(1, ...rows.map((r) => r.value));
-  return `<div class="bar-list">${rows
-    .map(
-      (r, i) => `<div class="bar-row">
-        <span class="bar-name" title="${esc(r.name)}">${accentName && i === 0 ? `<b>${esc(r.name)}</b>` : esc(r.name)}</span>
-        <div class="bar-track"><i style="width:${Math.max(1.5, (r.value / max) * 100).toFixed(1)}%${r.color ? `;background:${r.color}` : ""}"></i></div>
-        <span class="bar-val">${esc(r.display)}</span>
-      </div>`,
-    )
-    .join("")}</div>`;
-}
-
 export function emptyState(title: string, description: string, action?: { label: string; action: string }): string {
   return `<div class="empty-state">
     <div class="empty-icon">${icon("database", 20)}</div>
@@ -82,11 +69,6 @@ export function kvList(rows: { k: string; v: string; copy?: boolean; tone?: "ok"
       (row) => `<div class="kv-row"><span class="kv-k">${esc(row.k)}</span><span class="kv-v ${row.tone ?? ""}"${row.version ? " data-app-version" : ""}>${esc(row.v)}${row.copy ? `<button class="icon-btn" data-action="copy" data-copy="${esc(row.v)}" title="复制" aria-label="复制">${icon("copy", 12)}</button>` : ""}</span></div>`,
     )
     .join("")}</div>`;
-}
-
-export function notice(kind: "ok" | "warn" | "err" | "info", title: string, detail = "", actions = ""): string {
-  const iconName = kind === "ok" ? "checkCircle" : kind === "err" ? "xCircle" : kind === "warn" ? "alert" : "info";
-  return `<div class="notice ${kind}">${icon(iconName, 14)}<div class="notice-body"><b>${esc(title)}</b>${detail ? `<span>${esc(detail)}</span>` : ""}</div>${actions}</div>`;
 }
 
 export function pill(type: string, label?: string): string {
@@ -113,9 +95,4 @@ export function pane(opts: { title: string; en?: string; meta?: string; tools?: 
     ${sectionHead(opts.title, { en: opts.en, meta: opts.meta, tools: opts.tools })}
     <div class="pane-body ${opts.bodyCls ?? ""}">${opts.body}</div>
   </section>`;
-}
-
-/** Joins conditional class names. */
-export function cx(...parts: (string | false | null | undefined)[]): string {
-  return parts.filter(Boolean).join(" ");
 }
